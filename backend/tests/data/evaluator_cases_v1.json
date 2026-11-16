@@ -1,0 +1,1 @@
+{"version":"1.0","cases":[{"id":"complete","status":"completed","expected":"accepted"},{"id":"incomplete","status":"needs_revision","expected":"needs_revision"},{"id":"failed","status":"failed","expected":"rejected"},{"id":"approval","status":"needs_approval","expected":"needs_human_approval"}]}
