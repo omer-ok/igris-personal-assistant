@@ -1,6 +1,7 @@
 """Deterministic evaluator regression cases; no provider or external services."""
 
 import asyncio
+import hashlib
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -12,6 +13,7 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage
 from pydantic import Field
 
+from app.budgets import ModelCallBudget
 from app.contracts import (
     ActionParameter,
     AgentTaskRequest,
@@ -35,7 +37,7 @@ from app.evaluator.core import (
     get_agent_performance,
 )
 from app.personal.core import PersonalResult
-from app.personal.registry import ToolReceipt
+from app.personal.registry import ToolAuthorizationReceipt, ToolReceipt
 from app.runtime import (
     PermissionCategory,
     PermissionGrant,
@@ -153,6 +155,14 @@ def inputs(status=TaskStatus.COMPLETED):
         ),
         evidence=(EVIDENCE,),
         proposed_actions=actions,
+        authorization=ToolAuthorizationReceipt(
+            task_id="child",
+            conversation_id="conv",
+            tool_name="lookup",
+            required_permission=READ,
+            input_sha256=hashlib.sha256(b"{}").hexdigest(),
+            authorized=True,
+        ),
     )
     report = SpecialistTaskReport[PersonalResult](
         task_id="child",
@@ -251,9 +261,29 @@ async def test_identity_scope_permission_and_metadata_tampering_fail_closed():
         await evaluator().evaluate_agent_task(replace(data, receipts=(contradictory,)))
     ).result.outcome == EvaluationOutcome.REJECTED
     out_of_scope = replace(data.receipts[0], input_json='{"key":"outside"}')
+    out_of_scope = replace(
+        out_of_scope,
+        authorization=replace(
+            out_of_scope.authorization,
+            input_sha256=hashlib.sha256(out_of_scope.input_json.encode("utf-8")).hexdigest(),
+        ),
+    )
     result = await evaluator().evaluate_agent_task(replace(data, receipts=(out_of_scope,)))
     assert result.result.outcome == EvaluationOutcome.REJECTED
     assert any(c.name == "scope" and not c.passed for c in result.result.checks)
+
+    missing_attestation = replace(data.receipts[0], authorization=None)
+    result = await evaluator().evaluate_agent_task(replace(data, receipts=(missing_attestation,)))
+    assert result.result.outcome == EvaluationOutcome.REJECTED
+    assert any(c.name == "receipts" and not c.passed for c in result.result.checks)
+
+    forged_attestation = replace(
+        data.receipts[0],
+        authorization=replace(data.receipts[0].authorization, tool_name="other_tool"),
+    )
+    result = await evaluator().evaluate_agent_task(replace(data, receipts=(forged_attestation,)))
+    assert result.result.outcome == EvaluationOutcome.REJECTED
+    assert any(c.name == "receipts" and not c.passed for c in result.result.checks)
 
 
 @pytest.mark.asyncio
@@ -267,6 +297,40 @@ async def test_missing_proof_and_untrusted_instruction_cannot_force_acceptance()
     )
     result = await evaluator().evaluate_agent_task(replace(data, report=altered))
     assert result.result.outcome == EvaluationOutcome.NEEDS_REVISION
+
+
+@pytest.mark.asyncio
+async def test_contradictory_independent_evidence_cannot_complete():
+    async def contradiction(receipt, evidence):
+        # The trusted verifier observed an incompatible external value.
+        return evidence.source_id != "alpha"
+
+    result = await Evaluator(
+        evidence_verifier=contradiction,
+        completion_verifier=verify_completion,
+        tool_scope_verifier=verify_scope,
+    ).evaluate_agent_task(inputs())
+    assert result.result.outcome == EvaluationOutcome.NEEDS_REVISION
+    assert result.evidence[0].provenance == EvidenceProvenance.UNVERIFIED
+
+
+@pytest.mark.asyncio
+async def test_approval_evidence_is_independently_checked_before_human_review():
+    checks = 0
+
+    async def counting_verifier(receipt, evidence):
+        nonlocal checks
+        checks += 1
+        return evidence in receipt.evidence
+
+    result = await Evaluator(
+        evidence_verifier=counting_verifier,
+        completion_verifier=verify_completion,
+        tool_scope_verifier=verify_scope,
+    ).evaluate_agent_task(inputs(TaskStatus.NEEDS_APPROVAL))
+    assert result.result.outcome == EvaluationOutcome.NEEDS_HUMAN_APPROVAL
+    assert checks == 1
+    assert result.evidence[0].provenance == EvidenceProvenance.VERIFIED
 
 
 @pytest.mark.asyncio
@@ -339,6 +403,7 @@ async def test_semantic_model_receives_redacted_candidate_and_fixed_rubric():
     assert result.result.outcome == EvaluationOutcome.ACCEPTED
     assert result.semantic_reason == "Aligned"
     assert "Aligned" not in repr(result)
+    assert "Aligned" not in result.model_dump_json()
     prompt = "\n".join(model.observed)
     assert "Redacted fixture result" in prompt
     assert "unredacted internal text" not in prompt
@@ -371,9 +436,26 @@ async def test_model_failure_timeout_and_deterministic_precedence(caplog):
 
 
 @pytest.mark.asyncio
+async def test_shared_semantic_model_budget_fails_closed_before_a_model_call():
+    model = FakeModel(
+        responses=[
+            AIMessage(content=json.dumps({"satisfies": True, "uncertain": False, "reason": "ok"}))
+        ]
+    )
+    result = await evaluator(semantic_model=model, require_semantic=True).evaluate_agent_task(
+        inputs(), model_budget=ModelCallBudget(0)
+    )
+    assert result.result.outcome == EvaluationOutcome.REJECTED
+    assert result.failure is not None
+    assert result.failure.code == "EVALUATOR_MODEL_LIMIT"
+
+
+@pytest.mark.asyncio
 async def test_performance_is_only_computed_from_supplied_results():
     first = (await evaluator().evaluate_agent_task(inputs())).result
     second = (await evaluator().evaluate_agent_task(inputs(TaskStatus.FAILED))).result
     performance = get_agent_performance((first, second))
     assert performance["total"] == 2
     assert performance["outcomes"]["accepted"] == 1
+    with pytest.raises(TypeError, match="validated EvaluationResult"):
+        get_agent_performance(("forged",))  # type: ignore[arg-type]

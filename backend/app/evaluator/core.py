@@ -5,6 +5,7 @@ Never deserialize model-provided receipts or use a model verdict as fact verific
 """
 
 import asyncio
+import hashlib
 import inspect
 import json
 from collections.abc import Awaitable, Callable, Mapping
@@ -20,8 +21,13 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage
 from langgraph.errors import GraphRecursionError
 from langsmith import tracing_context
-from pydantic import Field, StrictBool, StringConstraints, ValidationError
+from pydantic import Field, PrivateAttr, StrictBool, StringConstraints, ValidationError
 
+from app.budgets import (
+    ModelCallBudget,
+    ModelCallBudgetExceeded,
+    SharedModelCallLimitMiddleware,
+)
 from app.contracts import (
     AgentTaskRequest,
     Contract,
@@ -37,7 +43,7 @@ from app.contracts import (
     ToolExecutionStatus,
 )
 from app.personal.core import PersonalResult
-from app.personal.registry import ToolReceipt
+from app.personal.registry import ToolAuthorizationReceipt, ToolReceipt
 from app.runtime import PermissionGrant, RuntimeContext
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
@@ -99,8 +105,26 @@ class EvaluationRun(Contract):
     evidence: tuple[EvidenceAssessment, ...] = ()
     pending_proposals: tuple[ProposedAction, ...] = ()
     failure: FailureInfo | None = None
-    # Untrusted model judgment; never use as instructions or logging material.
-    semantic_reason: Text | None = Field(default=None, repr=False)
+    # Untrusted model judgment. It is available only to the in-process caller
+    # for diagnosis and is deliberately excluded from serialized workflow
+    # results, traces, and logs.
+    semantic_reason: Text | None = Field(default=None, repr=False, exclude=True)
+    # Receipts are deliberately process-local. They are attached only by the
+    # evaluated workflow after deterministic validation so a UI projection can
+    # derive a small, verified view without making receipts serializable or
+    # model-visible.
+    _private_receipts: tuple[ToolReceipt, ...] = PrivateAttr(default=())
+
+    @property
+    def private_receipts(self) -> tuple[ToolReceipt, ...]:
+        return self._private_receipts
+
+    def retain_private_receipts(self, receipts: tuple[ToolReceipt, ...]) -> None:
+        if not isinstance(receipts, tuple) or not all(
+            isinstance(item, ToolReceipt) for item in receipts
+        ):
+            raise TypeError("private receipts must come from the trusted registry")
+        self._private_receipts = receipts
 
 
 class EvaluationLimits(Contract):
@@ -165,10 +189,14 @@ class Evaluator:
     def semantic_available(self) -> bool:
         return self._model is not None
 
-    async def evaluate_agent_task(self, data: EvaluationInput) -> EvaluationRun:
+    async def evaluate_agent_task(
+        self, data: EvaluationInput, *, model_budget: ModelCallBudget | None = None
+    ) -> EvaluationRun:
         """Validate a single attempt; all callbacks/receipts must be server-owned."""
         if not isinstance(data, EvaluationInput):
             raise TypeError("evaluation requires trusted EvaluationInput")
+        if model_budget is not None and not isinstance(model_budget, ModelCallBudget):
+            raise TypeError("model_budget must be a server-owned ModelCallBudget")
         deadline = asyncio.get_running_loop().time() + self.limits.timeout_seconds
         task_id = data.scope.specialist_task_id
         events = [EvaluationEvent(event="evaluation_started", task_id=task_id)]
@@ -279,6 +307,25 @@ class Evaluator:
                     if not isinstance(inputs, dict) or not isinstance(output, dict):
                         receipt_ok = False
                         break
+                    # A successful result is trustworthy only when the live
+                    # registry recorded an exact, pre-handler scope decision.
+                    # This attestation is independent from both the specialist
+                    # report and model-provided tool arguments.
+                    authorization = receipt.authorization
+                    expected_input_hash = hashlib.sha256(
+                        receipt.input_json.encode("utf-8")
+                    ).hexdigest()
+                    if not (
+                        isinstance(authorization, ToolAuthorizationReceipt)
+                        and authorization.authorized is True
+                        and authorization.task_id == receipt.task_id
+                        and authorization.conversation_id == receipt.conversation_id
+                        and authorization.tool_name == receipt.metadata.tool_name
+                        and authorization.required_permission == receipt.required_permission
+                        and authorization.input_sha256 == expected_input_hash
+                    ):
+                        receipt_ok = False
+                        break
                     observed_evidence = tuple(
                         EvidenceReference.model_validate(item)
                         for item in output.get("evidence", [])
@@ -338,47 +385,15 @@ class Evaluator:
                 "Tool input scope verification failed.",
                 failure_code="VERIFIER_ERROR",
             )
-        if report.status in {TaskStatus.FAILED, TaskStatus.NEEDS_APPROVAL}:
-            for evidence in report.evidence:
-                matching = next((r for r in receipts if evidence in r.evidence), None)
-                assessments.append(
-                    EvidenceAssessment(
-                        reference=evidence,
-                        execution_id=matching.metadata.execution_id if matching else None,
-                        provenance=(
-                            EvidenceProvenance.TOOL_RETURNED
-                            if matching
-                            else EvidenceProvenance.MODEL_CLAIM
-                        ),
-                    )
-                )
         if len({a.action_id for a in proposals}) != len(proposals):
             check("approval", False, "Proposed action identifiers must be unique.")
             return finish(EvaluationOutcome.REJECTED, "Ambiguous proposed actions.")
-        if report.status == TaskStatus.FAILED or report.errors:
-            check("tool_execution", False, "Specialist execution failed.")
-            return finish(EvaluationOutcome.REJECTED, "Specialist execution failed.")
         if not check(
             "tool_execution",
             all(r.metadata.status == ToolExecutionStatus.SUCCEEDED for r in receipts),
             "Every tool execution must succeed.",
         ):
             return finish(EvaluationOutcome.REJECTED, "A tool execution failed.")
-        if proposals or report.approval_required:
-            if not check(
-                "approval",
-                report.status == TaskStatus.NEEDS_APPROVAL
-                and report.approval_required
-                and report.proposed_actions == proposals,
-                "Approval proposals must match tool receipts.",
-            ):
-                return finish(EvaluationOutcome.REJECTED, "Approval proposal mismatch.")
-            return finish(
-                EvaluationOutcome.NEEDS_HUMAN_APPROVAL, "A proposed action requires human approval."
-            )
-        if report.proposed_actions:
-            check("approval", False, "Unmatched action proposal.")
-            return finish(EvaluationOutcome.REJECTED, "Unmatched action proposal.")
 
         claimed = report.evidence
         returned = tuple((r, e) for r in receipts for e in r.evidence)
@@ -389,7 +404,8 @@ class Evaluator:
             check("evidence", False, "Evidence references must be unambiguous.")
             return finish(EvaluationOutcome.REJECTED, "Ambiguous evidence.")
         matches = {e.model_dump_json(): (r, e) for r, e in returned}
-        if not claimed or {e.model_dump_json() for e in claimed} != set(matches):
+        evidence_matches = bool(claimed) and {e.model_dump_json() for e in claimed} == set(matches)
+        if not evidence_matches:
             for evidence in claimed:
                 match = matches.get(evidence.model_dump_json())
                 assessments.append(
@@ -401,6 +417,25 @@ class Evaluator:
                         else EvidenceProvenance.MODEL_CLAIM,
                     )
                 )
+            if not claimed and not matches and (proposals or report.approval_required):
+                if not check(
+                    "approval",
+                    report.status == TaskStatus.NEEDS_APPROVAL
+                    and report.approval_required
+                    and report.proposed_actions == proposals,
+                    "Approval proposals must match tool receipts.",
+                ):
+                    return finish(EvaluationOutcome.REJECTED, "Approval proposal mismatch.")
+                return finish(
+                    EvaluationOutcome.NEEDS_HUMAN_APPROVAL,
+                    "A proposed action requires human approval.",
+                )
+            if report.status == TaskStatus.FAILED or report.errors:
+                # Failure remains a failure. Do not upgrade unverified evidence
+                # merely because it was reported alongside it.
+                check("evidence", False, "Failure evidence is unsubstantiated.")
+                check("tool_execution", False, "Specialist execution failed.")
+                return finish(EvaluationOutcome.REJECTED, "Specialist execution failed.")
             check("evidence", False, "Required tool evidence is missing or unsubstantiated.")
             return finish(
                 EvaluationOutcome.NEEDS_REVISION, "Evidence is incomplete or unsubstantiated."
@@ -424,7 +459,17 @@ class Evaluator:
                             else EvidenceProvenance.UNVERIFIED,
                         )
                     )
-                complete = await self._verify_completion(data) is True
+                # Completion is only relevant for an accepted result. Do not
+                # let an unnecessary completion callback erase the distinct
+                # meaning of an already-failed or approval-held execution.
+                complete = True
+                if not (
+                    report.status == TaskStatus.FAILED
+                    or report.errors
+                    or proposals
+                    or report.approval_required
+                ):
+                    complete = await self._verify_completion(data) is True
             if timeout.expired():
                 raise TimeoutError
             current = asyncio.current_task()
@@ -449,7 +494,28 @@ class Evaluator:
             all(a.provenance == EvidenceProvenance.VERIFIED for a in assessments),
             "Evidence requires independent verification.",
         ):
+            if report.status == TaskStatus.FAILED or report.errors:
+                check("tool_execution", False, "Specialist execution failed.")
+                return finish(EvaluationOutcome.REJECTED, "Specialist execution failed.")
             return finish(EvaluationOutcome.NEEDS_REVISION, "Evidence remains unverified.")
+        if report.status == TaskStatus.FAILED or report.errors:
+            check("tool_execution", False, "Specialist execution failed.")
+            return finish(EvaluationOutcome.REJECTED, "Specialist execution failed.")
+        if proposals or report.approval_required:
+            if not check(
+                "approval",
+                report.status == TaskStatus.NEEDS_APPROVAL
+                and report.approval_required
+                and report.proposed_actions == proposals,
+                "Approval proposals must match tool receipts.",
+            ):
+                return finish(EvaluationOutcome.REJECTED, "Approval proposal mismatch.")
+            return finish(
+                EvaluationOutcome.NEEDS_HUMAN_APPROVAL, "A proposed action requires human approval."
+            )
+        if report.proposed_actions:
+            check("approval", False, "Unmatched action proposal.")
+            return finish(EvaluationOutcome.REJECTED, "Unmatched action proposal.")
         if not check(
             "completion",
             complete and report.status == TaskStatus.COMPLETED,
@@ -472,15 +538,19 @@ class Evaluator:
                     raise asyncio.CancelledError
                 if not isinstance(candidate, str) or not candidate.strip() or len(candidate) > 4000:
                     raise ValueError("invalid redacted semantic context")
+                middleware = []
+                if model_budget is not None:
+                    middleware.append(SharedModelCallLimitMiddleware(model_budget))
+                middleware.append(
+                    ModelCallLimitMiddleware(
+                        run_limit=self.limits.max_model_calls, exit_behavior="error"
+                    )
+                )
                 graph = create_agent(
                     model=self._model,
                     tools=[],
                     system_prompt=_SYSTEM,
-                    middleware=[
-                        ModelCallLimitMiddleware(
-                            run_limit=self.limits.max_model_calls, exit_behavior="error"
-                        )
-                    ],
+                    middleware=middleware,
                     response_format=ProviderStrategy(SemanticVerdict, strict=True),
                 )
                 with tracing_context(enabled=False, parent=False):
@@ -530,12 +600,20 @@ class Evaluator:
                     "Semantic output was invalid.",
                     failure_code="EVALUATOR_VALIDATION_ERROR",
                 )
-            except (ModelCallLimitExceededError, GraphRecursionError):
+            except (
+                ModelCallBudgetExceeded,
+                ModelCallLimitExceededError,
+                GraphRecursionError,
+            ) as exc:
                 check("semantics", False, "Semantic execution limit reached.")
                 return finish(
                     EvaluationOutcome.REJECTED,
                     "Semantic execution limit reached.",
-                    failure_code="EVALUATOR_LIMIT",
+                    failure_code=(
+                        "EVALUATOR_MODEL_LIMIT"
+                        if isinstance(exc, ModelCallBudgetExceeded)
+                        else "EVALUATOR_LIMIT"
+                    ),
                 )
             except Exception:  # noqa: BLE001 - never expose raw model errors
                 check("semantics", False, "Semantic evaluation failed.")
@@ -556,9 +634,11 @@ class Evaluator:
         return finish(EvaluationOutcome.ACCEPTED, "Task requirements and evidence were verified.")
 
 
-async def evaluate_agent_task(evaluator: Evaluator, data: EvaluationInput) -> EvaluationRun:
+async def evaluate_agent_task(
+    evaluator: Evaluator, data: EvaluationInput, *, model_budget: ModelCallBudget | None = None
+) -> EvaluationRun:
     """Server-bound entry point; never accept evaluator input from a model tool call."""
-    return await evaluator.evaluate_agent_task(data)
+    return await evaluator.evaluate_agent_task(data, model_budget=model_budget)
 
 
 def get_agent_benchmark(agent_name: str = "personal") -> dict[str, object]:
@@ -581,6 +661,10 @@ def get_agent_benchmark(agent_name: str = "personal") -> dict[str, object]:
 
 def get_agent_performance(results: tuple[EvaluationResult, ...]) -> dict[str, object]:
     """Aggregate caller-provided results in memory; no history is persisted."""
+    if not isinstance(results, tuple) or any(
+        not isinstance(result, EvaluationResult) for result in results
+    ):
+        raise TypeError("results must be a tuple of validated EvaluationResult values")
     return {
         "total": len(results),
         "outcomes": {

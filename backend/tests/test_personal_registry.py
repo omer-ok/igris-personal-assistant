@@ -286,7 +286,11 @@ async def test_call_limit_and_concurrency_are_per_binding():
     assert len(bound.observations) == 3
     with pytest.raises(RegistryToolError, match="CALL_LIMIT"):
         await bound.tools[0].ainvoke({"query": "fourth"})
-    assert len(bound.observations) == 3
+    assert len(bound.observations) == 4
+    assert all(
+        observation.metadata.status == ToolExecutionStatus.DENIED
+        for observation in bound.observations[2:]
+    )
     other = registry.bind(context(task_id="task-2"), lambda: NOW)
     await other.tools[0].ainvoke({"query": "independent"})
     assert len(other.observations) == 1

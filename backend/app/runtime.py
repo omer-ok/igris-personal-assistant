@@ -21,6 +21,16 @@ Clock = Callable[[], datetime]
 DEFAULT_TIMEZONE = "Asia/Karachi"
 
 
+def system_utc_clock() -> datetime:
+    """Default clock adapter for composition roots that do not inject one.
+
+    Business paths receive a ``Clock`` dependency and never call the system
+    clock themselves.  Tests supply a deterministic clock directly.
+    """
+
+    return datetime.now(UTC)
+
+
 class RuntimeModel(BaseModel):
     """Immutable, closed data shared with a specialist."""
 

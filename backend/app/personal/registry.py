@@ -5,6 +5,7 @@ below; its tools must still pass the same registry and permission boundaries.
 """
 
 import asyncio
+import hashlib
 import inspect
 import re
 from collections.abc import Awaitable, Callable, Sequence
@@ -28,6 +29,7 @@ from app.contracts import (
 from app.runtime import PermissionCategory, PermissionGrant, RuntimeContext
 
 Clock = Callable[[], datetime]
+ToolInputNormalizer = Callable[[Contract], Contract]
 _MAX_TOOL_INPUT_BYTES = 16_384
 _MAX_TOOL_OUTPUT_BYTES = 65_536
 _RESERVED_INPUTS = frozenset(
@@ -82,6 +84,7 @@ class PersonalToolSpec:
     output_schema: type[PersonalToolOutput]
     handler: Callable[[Contract], Awaitable[PersonalToolOutput]]
     timeout_seconds: float = 5.0
+    input_normalizer: ToolInputNormalizer | None = None
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", self.name):
@@ -115,6 +118,11 @@ class PersonalToolSpec:
             raise ValueError("tool handler must be async")
         if not 0 < self.timeout_seconds <= 300:
             raise ValueError("invalid tool timeout")
+        if self.input_normalizer is not None and (
+            not callable(self.input_normalizer)
+            or inspect.iscoroutinefunction(self.input_normalizer)
+        ):
+            raise ValueError("tool input normalizer must be a synchronous callable")
 
 
 class MCPToolRegistry(Protocol):
@@ -130,6 +138,25 @@ class ToolObservation:
     input: Contract | None = field(repr=False)
     output: PersonalToolOutput | None = field(repr=False)
     metadata: ToolExecutionMetadata
+
+
+@dataclass(frozen=True, slots=True)
+class ToolAuthorizationReceipt:
+    """Server-side evidence that exact validated input passed the scope gate.
+
+    This record is made inside :class:`BoundPersonalTools`, immediately after
+    the trusted authorizer accepts a canonical input snapshot and before the
+    handler can begin.  It is deliberately not a Pydantic/model-facing
+    contract.  It cannot grant a permission; it records the decision that the
+    registry already enforced for one tool invocation.
+    """
+
+    task_id: str
+    conversation_id: str
+    tool_name: str
+    required_permission: PermissionGrant
+    input_sha256: str
+    authorized: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +176,7 @@ class ToolReceipt:
     output_json: str | None = field(repr=False)
     evidence: tuple[EvidenceReference, ...] = field(repr=False)
     proposed_actions: tuple[ProposedAction, ...] = field(repr=False)
+    authorization: ToolAuthorizationReceipt | None = field(default=None, repr=False)
 
 
 class ToolCallBudget:
@@ -266,6 +294,7 @@ class BoundPersonalTools:
         self._budget = budget
         self._tool_input_authorizer = tool_input_authorizer
         self._attempts = 0
+        self._attempt_lock = Lock()
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._observations: list[ToolObservation] = []
         self._receipts: list[ToolReceipt] = []
@@ -280,9 +309,13 @@ class BoundPersonalTools:
         return tuple(self._receipts)
 
     def _claim_call(self) -> bool:
-        self._attempts += 1
+        # This method has no await point, but a lock also keeps direct registry
+        # use safe if a host invokes bound tools from more than one thread.
+        with self._attempt_lock:
+            self._attempts += 1
+            locally_allowed = self._attempts <= self._max_calls
         globally_allowed = self._budget is None or self._budget.claim()
-        return self._attempts <= self._max_calls and globally_allowed
+        return locally_allowed and globally_allowed
 
     def _now(self) -> datetime:
         value = self._clock()
@@ -299,6 +332,7 @@ class BoundPersonalTools:
         *,
         input_value: Contract | None = None,
         output: PersonalToolOutput | None = None,
+        authorization: ToolAuthorizationReceipt | None = None,
         code: str | None = None,
     ) -> None:
         try:
@@ -334,14 +368,13 @@ class BoundPersonalTools:
                 output_json=output.model_dump_json() if output is not None else None,
                 evidence=output.evidence if output is not None else (),
                 proposed_actions=output.proposed_actions if output is not None else (),
+                authorization=authorization,
             )
         )
 
     def _make_tool(self, spec: PersonalToolSpec) -> StructuredTool:
         def invalid_input(_: ValidationError) -> str:
             allowed = self._claim_call()
-            if self._attempts > self._max_calls + 1:
-                raise RegistryToolError("CALL_LIMIT") from None
             try:
                 started = self._now()
             except Exception:  # noqa: BLE001 - reject an invalid injected clock safely
@@ -352,8 +385,6 @@ class BoundPersonalTools:
 
         async def invoke(**kwargs: object) -> str:
             allowed = self._claim_call()
-            if self._attempts > self._max_calls + 1:
-                raise RegistryToolError("CALL_LIMIT") from None
             execution_id = str(uuid4())
             try:
                 started = self._now()
@@ -365,6 +396,7 @@ class BoundPersonalTools:
                 raise RegistryToolError("CLOCK_ERROR") from None
 
             input_value: Contract | None = None
+            authorization: ToolAuthorizationReceipt | None = None
             try:
                 if not allowed:
                     raise RegistryToolError("CALL_LIMIT")
@@ -375,6 +407,15 @@ class BoundPersonalTools:
                 input_value = spec.input_schema.model_validate(kwargs)
                 if len(input_value.model_dump_json().encode("utf-8")) > _MAX_TOOL_INPUT_BYTES:
                     raise RegistryToolError("INPUT_TOO_LARGE")
+                if spec.input_normalizer is not None:
+                    normalized = spec.input_normalizer(input_value.model_copy(deep=True))
+                    if not isinstance(normalized, spec.input_schema):
+                        raise RegistryToolError("INVALID_INPUT")
+                    input_value = spec.input_schema.model_validate(
+                        normalized.model_dump(mode="python")
+                    )
+                    if len(input_value.model_dump_json().encode("utf-8")) > _MAX_TOOL_INPUT_BYTES:
+                        raise RegistryToolError("INPUT_TOO_LARGE")
                 async with asyncio.timeout(spec.timeout_seconds) as deadline:
                     async with self._semaphore:
                         if self._tool_input_authorizer is not None:
@@ -397,6 +438,19 @@ class BoundPersonalTools:
                             current = asyncio.current_task()
                             if current is not None and current.cancelling():
                                 raise asyncio.CancelledError
+                            # Capture an immutable fingerprint only after the
+                            # trusted scope gate has approved this exact typed
+                            # input, and before the handler can run.
+                            authorization = ToolAuthorizationReceipt(
+                                task_id=self._context.task_id,
+                                conversation_id=self._context.conversation_id,
+                                tool_name=spec.name,
+                                required_permission=spec.permission,
+                                input_sha256=hashlib.sha256(
+                                    input_value.model_dump_json().encode("utf-8")
+                                ).hexdigest(),
+                                authorized=True,
+                            )
                         # Keep a separate snapshot for completion checks, even if
                         # a handler mutates nested containers in its own input.
                         raw_output = await spec.handler(input_value.model_copy(deep=True))
@@ -426,6 +480,7 @@ class BoundPersonalTools:
                     started,
                     ToolExecutionStatus.CANCELLED,
                     input_value=input_value,
+                    authorization=authorization,
                     code="CANCELLED",
                 )
                 raise
@@ -436,6 +491,7 @@ class BoundPersonalTools:
                     started,
                     ToolExecutionStatus.TIMED_OUT,
                     input_value=input_value,
+                    authorization=authorization,
                     code="TIMEOUT",
                 )
                 raise RegistryToolError("TIMEOUT") from None
@@ -446,7 +502,13 @@ class BoundPersonalTools:
                     else ToolExecutionStatus.FAILED
                 )
                 self._record(
-                    spec, execution_id, started, status, input_value=input_value, code=exc.code
+                    spec,
+                    execution_id,
+                    started,
+                    status,
+                    input_value=input_value,
+                    authorization=authorization,
+                    code=exc.code,
                 )
                 raise
             except ValidationError:
@@ -456,6 +518,7 @@ class BoundPersonalTools:
                     started,
                     ToolExecutionStatus.FAILED,
                     input_value=input_value,
+                    authorization=authorization,
                     code="INVALID_INPUT",
                 )
                 raise RegistryToolError("INVALID_INPUT") from None
@@ -466,6 +529,7 @@ class BoundPersonalTools:
                     started,
                     ToolExecutionStatus.FAILED,
                     input_value=input_value,
+                    authorization=authorization,
                     code="TOOL_ERROR",
                 )
                 raise RegistryToolError("TOOL_ERROR") from None
@@ -476,6 +540,7 @@ class BoundPersonalTools:
                 ToolExecutionStatus.SUCCEEDED,
                 input_value=input_value,
                 output=output,
+                authorization=authorization,
             )
             if self._observations[-1].metadata.status != ToolExecutionStatus.SUCCEEDED:
                 raise RegistryToolError("CLOCK_ERROR")

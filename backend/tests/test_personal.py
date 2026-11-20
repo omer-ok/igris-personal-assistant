@@ -1,6 +1,7 @@
 """Personal Agent tests use actual local graphs and inert, typed fixture tools."""
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from typing import Any
 
@@ -20,6 +21,7 @@ from app.contracts import (
     ToolExecutionStatus,
 )
 from app.personal import PersonalAgent, PersonalLimits
+from app.personal.core import _log_exception
 from app.personal.registry import PersonalToolOutput, PersonalToolRegistry, PersonalToolSpec
 from app.runtime import (
     PermissionCategory,
@@ -54,6 +56,45 @@ class ScriptedModel(FakeMessagesListChatModel):
 class FailingModel(ScriptedModel):
     def _generate(self, *args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("private model diagnostic")
+
+
+@pytest.mark.asyncio
+async def test_personal_model_error_logs_only_a_fixed_stage_and_exception_type(monkeypatch):
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def capture(message, *, extra):
+        events.append((message, extra))
+
+    monkeypatch.setattr(logging.getLogger("igris"), "warning", capture)
+    result = await PersonalAgent(
+        FailingModel(responses=[draft()]), response_mode="tool", clock=lambda: NOW
+    ).run(task())
+    assert result.report.status == TaskStatus.FAILED
+    assert result.report.errors[0].code == "MODEL_ERROR"
+    assert events == [
+        (
+            "agent_execution_error",
+            {"safe_metadata": {"stage": "personal_model", "exception_type": "RuntimeError"}},
+        )
+    ]
+    assert "private model diagnostic" not in repr(events)
+
+
+def test_unknown_exception_class_names_and_messages_do_not_enter_diagnostics(monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        logging.getLogger("igris"),
+        "warning",
+        lambda message, *, extra: events.append((message, extra)),
+    )
+    private_exception = type("sensitive_user_data", (Exception,), {})
+    _log_exception("personal_execution", private_exception("private provider text"))
+    assert events == [
+        (
+            "agent_execution_error",
+            {"safe_metadata": {"stage": "personal_execution", "exception_type": "OtherError"}},
+        )
+    ]
 
 
 class FailAfterFirstCall(ScriptedModel):

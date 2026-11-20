@@ -1,10 +1,10 @@
-# Igris Personal Assistant – AGENTS.md
+# Igris Personal Assistant — AGENTS.md
 
 **Project:** Igris Personal Assistant  
 **Architecture:** Multi-agent personal AI assistant  
 **Deployment:** Local-first  
 **Backend:** Python 3.12+ / FastAPI  
-**Frontend:** Next.js App Router / TypeScript  
+**Frontend:** Next.js App Router / React / TypeScript
 **Agent Framework:** LangChain `create_agent` / LangGraph  
 **Orchestration:** Supervisor with specialist agents exposed as tools  
 **Structured Outputs:** Pydantic v2  
@@ -12,8 +12,10 @@
 **Database:** PostgreSQL (Milestone 4 – Deferred)  
 **Vector Database:** Qdrant (Milestone 4 – Deferred)  
 **Timezone:** Asia/Karachi  
-**Initial Model Strategy:** Hybrid cloud/local  
-**Current Development Priority:** Milestone 1 – Supervisor + Personal Agent
+**Model Strategy:** Hybrid cloud/local, currently configured cloud models
+**Current Milestone:** Milestone 1 – Supervisor and Personal Agent
+**Latest Implemented Phase:** Phase 1.10 – Integration and Acceptance
+**Current Status:** Implementation resumed and completed; full human acceptance remains outstanding.
 
 ---
 
@@ -21,93 +23,137 @@
 
 Build Igris, an intelligent, autonomous personal AI assistant capable of managing personal, professional, technical and financial activities.
 
+Igris must behave like a personal assistant, not simply a task-execution chatbot.
+
+Users must be able to:
+
+- Have natural, casual conversations.
+- Ask general questions.
+- Search and read emails.
+- Retrieve calendar events.
+- Read and analyse documents.
+- Search Google Maps and Places.
+- Find nearby businesses using their location, with consent.
+- Delegate complex tasks to specialist agents.
+- Receive progress updates and verified results.
+- Review actions requiring approval.
+
 Igris should eventually support:
 
-- Gmail intelligence and email categorisation.
-- Google Calendar and meeting management.
+- Gmail intelligence.
+- Google Calendar management.
 - Google Maps and Places.
 - PDF, DOCX and document intelligence.
 - Job discovery and career management.
 - CV analysis and updates.
 - Software engineering assistance.
-- Personal finance, budgets and savings.
+- Personal finance.
 - Persistent personal memory.
 - RAG-based personal knowledge retrieval.
 - WhatsApp notifications and approvals.
 - Natural speech-to-speech conversations.
 
-Igris should behave as an agentic assistant, not merely a conversational chatbot.
+## Core behavioural principles
 
-It must:
+1. Understand user intent before deciding whether execution is necessary.
+2. Distinguish ordinary conversation from actionable requests.
+3. Plan complex tasks.
+4. Delegate tasks to appropriate specialists.
+5. Execute tools only with appropriate permissions.
+6. Collect verifiable evidence.
+7. Evaluate specialist results independently.
+8. Request revisions when necessary.
+9. Obtain human approval for consequential actions.
+10. Present clear, natural and truthful responses.
 
-1. Understand user intent.
-2. Plan tasks.
-3. Delegate to specialist agents.
-4. Execute tools with appropriate permissions.
-5. Collect evidence.
-6. Evaluate specialist results.
-7. Request revisions when necessary.
-8. Obtain human approval for consequential actions.
-9. Present verified results.
+**Critical:** Casual conversation must never be forced into a task-planning workflow.
 
-The initial application must run locally on the developer's machine.
+---
 
-**Development principle:** Build a reliable, testable foundation before introducing additional agents and infrastructure.
+# 2. Current Implementation Status
 
-# 2. Core Architecture
+Codex must inspect the repository and verify the actual implementation before modifying anything.
 
-## 2.1 Supervisor Agent
+The following represents the reported implementation status, not permission to assume every external integration has passed live acceptance.
 
-Igris Supervisor is the central orchestration agent.
+| Phase | Capability | Status |
+|---|---|---|
+| 0 | Project foundation | Implemented |
+| 1.1–1.4 | Agent contracts, Supervisor, Personal Agent, Evaluator | Implemented |
+| 1.5 | Google OAuth foundation | Implemented |
+| 1.6 | Gmail MCP | Implemented |
+| 1.7 | Calendar MCP | Implemented |
+| 1.8 | Google Documents integration | Implemented |
+| 1.9 | Google Maps and Places | Implemented |
+| 1.10 | Chat, dashboard and integration work | Implemented, pending full acceptance |
+
+## Outstanding acceptance items
+
+- Real Google OAuth consent and account authorization.
+- Live Gmail, Calendar and Documents retrieval.
+- Browser verification of Maps JavaScript and Advanced Markers.
+- Verification of Places search and nearby search from the actual UI.
+- Verification of location-consent behaviour.
+- Verification of the complete conversation lifecycle.
+- Local PDF/DOCX extraction and OCR capability, which is not yet implemented.
+- Full manual regression testing.
+
+The acceptance audit identified the following gaps; Phase 1.11 remediation is in progress:
+
+- Casual conversation no longer renders workflow panels, and the dashboard has a bounded conversation history.
+- Selected places receive short-lived server-issued capabilities for scoped follow-ups; live end-to-end verification remains outstanding.
+- Accepted Gmail, Calendar and Documents observations can be projected from checked receipts. Inbox listing currently returns IDs, not sender and subject metadata; thread output consists of excerpts rather than a generated summary.
+- The Documents authorization detector recognizes the service's missing-grant code; live reconnection remains untested.
+- Place markers and cards are synchronized in the UI, and empty results have a message. Live Maps verification remains outstanding.
+- The UI no longer automatically fetches details, hours or photos through direct Places endpoints. Follow-up hours and details use the evaluated workflow; photo display through that workflow remains outstanding.
+- The evaluator checks receipts, scope and evidence provenance; it does not independently corroborate Google data or guarantee semantic correctness.
+- Prior conversation is bounded and truncated to the API limit; OAuth navigation retains the pending prompt but not the whole conversation.
+
+Do not mark Milestone 1 accepted until its actual acceptance criteria pass.
+
+---
+
+# 3. Core Architecture
+
+## 3.1 Supervisor Agent
 
 Use LangChain `create_agent` running on LangGraph.
 
-Responsibilities:
+The Supervisor is responsible for:
 
-- Understand user requests.
-- Determine task complexity.
-- Identify appropriate specialists.
-- Break complex requests into subtasks.
-- Delegate work to specialist agents.
-- Receive structured specialist reports.
-- Evaluate completed work.
-- Request revisions when necessary.
-- Manage approval requirements.
-- Produce the final response.
+- Understanding user intent.
+- Identifying whether a request is conversational or actionable.
+- Deciding whether planning is necessary.
+- Selecting appropriate specialists.
+- Creating task plans for complex requests.
+- Delegating work.
+- Receiving structured specialist reports.
+- Evaluating completed work.
+- Managing revisions.
+- Enforcing approval boundaries.
+- Producing the final response.
 
-The Supervisor must expose specialist agents as tools.
-
-Example conceptual architecture:
-
-```python
-supervisor_tools = [
-    call_personal_agent,
-    evaluate_agent_task,
-    get_agent_benchmark,
-    get_agent_performance,
-]
-```
+The Supervisor must expose specialists as callable tools.
 
 The Supervisor must not directly access unrestricted Google credentials or raw external API clients.
 
-Do not introduce a separate orchestration framework unless a demonstrated technical requirement justifies it.
+Do not introduce another orchestration framework without a demonstrated technical requirement.
 
-## 2.2 Specialist Agents
+## 3.2 Specialist Agents
 
 Each specialist must have:
 
 - Independent system prompt.
-- Pydantic input schema.
-- Pydantic output schema.
+- Pydantic input and output schemas.
 - Independent MCP tool registry.
 - Explicit permissions.
-- Independent error handling.
+- Error handling.
 - Evaluation benchmarks.
 - Observable execution metadata.
 
-Specialist agents must be reusable and independently testable.
+Initial specialist:
 
-The first specialist is Personal Agent.
+- Personal Agent.
 
 Future specialists:
 
@@ -116,54 +162,11 @@ Future specialists:
 - Finance Agent.
 - Research Agent.
 
-Only implement specialists belonging to the current milestone.
+Only implement specialists belonging to the authorised milestone.
 
-## 2.3 Specialist Agents as Supervisor Tools
-
-Specialists must be exposed as callable tools to the Supervisor.
-
-The Supervisor should invoke the specialist using a validated Pydantic input contract.
-
-Conceptual example:
-
-```python
-class SpecialistTaskInput(BaseModel):
-    task_id: str
-    objective: str
-    instructions: str
-    context: RuntimeContext
-    permissions: list[str]
-    expected_output: str
-```
-
-The specialist must return a validated report.
-
-```python
-class SpecialistTaskReport(BaseModel):
-    task_id: str
-    agent_name: str
-    status: TaskStatus
-    summary: str
-    result: dict
-    evidence: list[EvidenceReference]
-    tool_metadata: list[ToolExecutionMetadata]
-    proposed_actions: list[ProposedAction]
-    approval_required: bool
-    warnings: list[str]
-    errors: list[str]
-```
-
-The actual implementation must use appropriate typed schemas instead of relying on arbitrary dictionaries wherever possible.
-
-Each specialist maintains its own MCP client connections and tool registry.
-
-The Supervisor receives the specialist's structured output, not unrestricted access to its internal tools.
-
-## 2.4 Structured Agent Communication
+## 3.3 Structured Communication
 
 All agent-to-agent communication must use validated Pydantic v2 models.
-
-Do not use unstructured prose as the primary orchestration contract.
 
 Task statuses:
 
@@ -181,44 +184,145 @@ Evaluation outcomes:
 - needs_revision
 - needs_human_approval
 
-Every report must include:
+Never use unstructured prose as the primary orchestration contract.
 
-- Task ID.
-- Agent name.
-- Status.
-- Summary.
-- Structured result.
-- Evidence references.
-- Tool execution metadata.
-- Proposed actions.
-- Approval requirements.
-- Warnings.
-- Errors.
+## 3.4 Reasoning and Observability
 
-Validate specialist output before passing it to the Supervisor.
+Never expose or persist private model Chain-of-Thought.
 
-## 2.5 Reasoning and Observability
-
-Do not request, extract, expose or persist private model Chain-of-Thought or hidden reasoning tokens.
-
-The Supervisor should receive sufficient observable information to evaluate specialist performance.
-
-Use:
+Use observable execution information:
 
 - Task plans.
 - Decision summaries.
-- Tool calls and results.
+- Tool calls.
+- Tool results.
 - Evidence references.
 - Validation results.
 - Confidence assessments.
 - Failure explanations.
 - Execution timelines.
 
-Keep internal model reasoning separate from application observability.
+---
 
-# 3. Shared Runtime Context
+# 4. Conversation Behaviour — Mandatory
 
-All agents must receive a shared runtime context.
+This section is critical to the user experience.
+
+Igris must support two distinct interaction paths.
+
+## 4.1 Conversational Path
+
+Examples:
+
+- Hi.
+- Hi there.
+- How are you?
+- What can you help me with?
+- Explain artificial intelligence.
+- What is the difference between RAG and fine-tuning?
+- Tell me something interesting.
+
+Requirements:
+
+- Respond naturally and conversationally.
+- Do not create a task plan.
+- Do not create TODOs.
+- Do not invoke the Personal Agent.
+- Do not invoke MCP tools.
+- Do not invoke Google integrations.
+- Do not show artificial execution progress.
+- Do not report that planning has completed.
+
+A greeting must receive a greeting.
+
+General knowledge questions must receive direct answers.
+
+The conversational path must be bounded and tool-free.
+
+Model failures must be reported honestly. Never mark a failed model invocation as completed.
+
+## 4.2 Actionable Request Path
+
+Examples:
+
+- Check my email.
+- Find unread emails.
+- What meetings do I have tomorrow?
+- Find a coffee shop near my location.
+- Search Italian restaurants in Karachi.
+- Read this document.
+- Find an available meeting slot.
+
+Requirements:
+
+1. Understand the request.
+2. Identify the required integration.
+3. Check the necessary permissions.
+4. Request OAuth authorization or location consent when necessary.
+5. Create an execution plan when appropriate.
+6. Invoke the appropriate specialist.
+7. Execute approved tools.
+8. Validate results.
+9. Run independent evaluation.
+10. Return a natural response with verified evidence.
+
+Simple requests should not be unnecessarily over-planned.
+
+## 4.3 Conversation Context
+
+Maintain conversation continuity using the existing conversation identifiers and runtime mechanisms.
+
+The assistant should understand follow-up messages within the available conversation context.
+
+Do not introduce persistent conversation memory or a database during Milestones 1–3.
+
+Do not invent information from earlier conversations when it is unavailable.
+
+## 4.4 OAuth Connection Experience
+
+When a user requests an integration that is not authorized:
+
+- Identify the required integration.
+- Return a fixed, trusted Connect action.
+- Use the existing incremental OAuth authorization flow.
+- Request only the scopes required for the requested capability.
+- Never fabricate a successful connection.
+- Never expose OAuth tokens to the frontend or LLM.
+
+After authorization:
+
+- Return the browser to the dashboard.
+- Preserve the pending user request.
+- Allow the user to review and retry the request.
+- Do not silently execute a consequential action.
+
+Supported integrations:
+
+- Gmail.
+- Calendar.
+- Documents.
+
+## 4.5 Location Consent
+
+Nearby Places requests require either:
+
+- Explicit browser geolocation consent, or
+- A manually supplied locality.
+
+Requirements:
+
+- Never access geolocation without user consent.
+- Never infer precise coordinates from an approximate location.
+- Resolve coordinates on the trusted server side.
+- Freeze the approved location in the execution scope.
+- Never allow the model to override trusted coordinates with arbitrary tool arguments.
+- Do not expose precise coordinates unnecessarily in logs or responses.
+
+---
+
+# 5. Shared Runtime Context
+
+All agents must receive shared runtime context.
 
 Required information:
 
@@ -235,106 +339,62 @@ Required information:
 
 Default timezone:
 
-```python
-Asia/Karachi
-```
+`Asia/Karachi`
 
 Requirements:
 
 - Use timezone-aware datetime objects.
-- Never hardcode the current date in system prompts.
-- Resolve tomorrow, next Monday and similar expressions using runtime time.
+- Never hardcode the current date in prompts.
+- Resolve relative dates using runtime time.
 - Use UTC for internal timestamps.
-- Preserve the original timezone for calendar events.
-- Provide current time to every specialist invocation.
-- Refresh the runtime timestamp when starting a new task.
+- Preserve the appropriate timezone for calendar events.
+- Refresh runtime timestamps for new tasks.
 
-Memory references must remain optional until Milestone 4.
+Memory remains optional until Milestone 4.
 
-# 4. Personal Agent – Milestone 1
+---
 
-Personal Agent is the first specialist.
+# 6. Personal Agent — Milestone 1
 
-It must support four capabilities:
+Personal Agent is the first specialist exposed to the Supervisor.
+
+Capabilities:
 
 1. Gmail intelligence.
 2. Google Calendar.
-3. Document intelligence.
+3. Google Documents.
 4. Google Maps and Places.
 
-Personal Agent must be exposed as a tool to the Supervisor.
+## 6.1 Google Integration Architecture
 
-## 4.1 Google Integration Architecture
+Keep Google API communication separate from orchestration.
 
-Separate Google API communication from agent orchestration.
-
-Intended structure:
+Architecture:
 
 ```text
-integrations/
-└── google/
-    ├── auth/
-    │   ├── oauth.py
-    │   ├── token_store.py
-    │   └── scopes.py
-    ├── gmail/
-    │   ├── client.py
-    │   ├── service.py
-    │   └── schemas.py
-    ├── calendar/
-    │   ├── client.py
-    │   ├── service.py
-    │   └── schemas.py
-    └── maps/
-        ├── places_client.py
-        ├── routes_client.py
-        └── schemas.py
-
-mcp_servers/
-├── gmail/
-├── calendar/
-├── documents/
-└── places/
+Google APIs → Google Integration Services → MCP Servers
+→ Personal Agent MCP Client → Personal Agent → Supervisor Tool
+→ Supervisor Evaluator → Next.js Interface
 ```
 
-The architecture must follow:
+Google SDK calls must not be embedded directly in agent prompts.
 
-```text
-Google APIs
-    ↓
-Google Integration Services
-    ↓
-MCP Servers
-    ↓
-Personal Agent MCP Client
-    ↓
-Personal Agent
-    ↓
-Supervisor Tool
-    ↓
-Supervisor Evaluator
-    ↓
-Next.js Interface
-```
-
-Google SDK calls must not be embedded directly in agent prompts or orchestration code.
-
-## 4.2 Gmail Integration
+## 6.2 Gmail Integration
 
 Use the official Gmail API.
 
-Initial capabilities:
+Target read-only capabilities (some remain outstanding):
 
 - Search emails.
-- Retrieve email messages.
-- Retrieve email threads.
-- Read unread emails.
+- Retrieve messages.
+- Retrieve threads.
+- List unread emails.
 - Categorise emails.
 - Summarise conversations.
 - Extract attachment metadata.
-- Download authorised attachments.
+- Retrieve authorised attachments.
 
-Initial MCP tools:
+Target MCP tools include:
 
 - `search_emails`
 - `get_email`
@@ -345,7 +405,11 @@ Initial MCP tools:
 - `list_email_attachments`
 - `download_email_attachment`
 
-Initial email categories:
+The current Gmail implementation provides search, message and thread reads,
+labels and attachment metadata. Attachment downloading, categorisation and
+thread summarisation are not established by the current implementation.
+
+Categories:
 
 - Job opportunities.
 - Important.
@@ -355,28 +419,26 @@ Initial email categories:
 - Action required.
 - Other.
 
-Return actual Gmail message IDs and thread IDs.
+Return real Gmail message and thread IDs.
 
-Do not fabricate message content or metadata.
-
-**Initial implementation must be read-only.**
+Do not fabricate message content.
 
 Do not implement email sending during Milestone 1.
 
-## 4.3 Google Calendar Integration
+## 6.3 Calendar Integration
 
 Use Google Calendar API v3.
 
-Initial capabilities:
+Read-only capabilities:
 
 - List upcoming events.
 - Retrieve event details.
 - Check availability.
 - Identify scheduling conflicts.
 - Find available meeting slots.
-- Retrieve calendar timezone information.
+- Retrieve timezone information.
 
-Initial MCP tools:
+MCP tools:
 
 - `list_calendar_events`
 - `get_calendar_event`
@@ -384,73 +446,52 @@ Initial MCP tools:
 - `find_meeting_slots`
 - `list_calendars`
 
-Future write capabilities:
+Calendar creation, modification and cancellation remain future capabilities and require explicit human approval.
 
-- `create_calendar_event`
-- `update_calendar_event`
-- `cancel_calendar_event`
+## 6.4 Google Documents Integration
 
-All calendar creation, modification and cancellation must require explicit human approval.
+Phase 1.8 provides Google Documents integration.
 
-Do not request write scopes during initial read-only implementation.
+Initial typed, read-only tools:
 
-## 4.4 Document Intelligence
-
-Supported formats:
-
-- PDF.
-- DOCX.
-- Scanned PDF.
-- Images.
-- Gmail attachments.
-
-Preferred libraries:
-
-- PyMuPDF for PDF extraction.
-- python-docx for Word documents.
-- Tesseract for local OCR.
-- Optional Google Document AI for advanced OCR.
-
-Document MCP tools:
-
-- `read_pdf`
-- `read_docx`
-- `ocr_document`
-- `extract_document_tables`
-- `extract_document_metadata`
-- `summarise_document`
-- `search_document`
+- Six document tools, as implemented in the existing registry.
 
 Requirements:
 
-- Preserve document provenance.
-- Include filename.
-- Include page number when applicable.
-- Include extraction method.
-- Preserve table structure where possible.
-- Validate file types and file sizes.
-- Treat extracted document content as untrusted input.
-- Protect against prompt injection embedded in documents.
+- Preserve source provenance.
+- Treat document content as untrusted.
+- Bound extraction size.
+- Report truncation explicitly.
+- Do not claim that incomplete content is complete.
+- Do not expose raw provider payloads.
+- Do not persist document contents unnecessarily.
 
-## 4.5 Google Maps and Places
+**Known limitation:** The current integration does not establish local PDF/DOCX/OCR support.
+
+Local document capabilities remain outstanding:
+
+- PDF extraction.
+- DOCX extraction.
+- Scanned PDF OCR.
+- Image OCR.
+- Table extraction.
+- Local attachment processing.
+
+Do not claim these features are available until implemented and tested.
+
+## 6.5 Google Maps and Places
 
 Use Google Maps Platform.
 
-Frontend:
-
-- Google Maps JavaScript API.
-- Interactive map.
-- Place markers.
-- Place detail panels.
-- Search results.
-- Selected location information.
-
 Backend:
 
-- Google Places API (New).
-- Google Routes API when required.
+- Places API (New).
+- Fixed-host asynchronous HTTP client.
+- Typed integration service.
+- Places MCP server.
+- Personal Agent tool registry.
 
-Initial MCP tools:
+Tools:
 
 - `search_places`
 - `nearby_places`
@@ -458,168 +499,159 @@ Initial MCP tools:
 - `get_place_hours`
 - `get_place_photos`
 
-Future tools:
+Frontend:
 
-- `get_directions`
-- `calculate_distance`
-- `calculate_travel_time`
+- Google Maps JavaScript API.
+- Configured Map ID.
+- Advanced Markers.
+- Interactive map.
+- Place markers.
+- Search results.
+- Place details.
+- Opening hours.
+- Photos and attribution.
+- Responsive and fallback states.
 
-Place response schemas must support:
+Requirements:
 
-- Place ID.
-- Name.
-- Address.
-- Latitude.
-- Longitude.
-- Rating, when available.
-- Category.
-- Google Maps URI, when available.
-- Opening hours, when available.
-- Attribution information.
+- Render structured API results.
+- Synchronise map markers and search results.
+- Display details for selected places.
+- Preserve Google attribution.
+- Handle loading, empty and error states.
+- Never generate map HTML or JavaScript through an LLM.
+- Never accept arbitrary provider URLs from model output.
+- Do not expose the backend Maps API key.
+- Do not persist restricted Places content beyond permitted retention.
+- Respect Google Maps caching and billing requirements.
 
-The frontend must render structured API responses.
+A map must not display fabricated markers.
 
-Never generate map HTML or JavaScript through the LLM.
+If no verified locations are returned, communicate that honestly.
 
-Follow Google Maps attribution, caching, billing and usage requirements.
+## 6.6 Maps Credential Separation
 
-# 5. Google Cloud and OAuth Configuration
+Required environment variables:
 
-Use one Google Cloud project for the initial integrations.
-
-Required APIs:
-
-- Gmail API.
-- Google Calendar API.
-- Maps JavaScript API.
-- Places API (New).
-- Routes API when required.
-
-## OAuth Configuration
-
-- Configure Google Auth Platform.
-- Use OAuth 2.0.
-- Use a Web application OAuth client.
-- Use the FastAPI callback flow.
-- Add the developer's account as a test user when applicable.
-- Implement CSRF protection using OAuth state.
-- Use incremental authorisation.
-- Request only the scopes needed for the current feature.
-
-Initial Gmail scope:
-
-```text
-https://www.googleapis.com/auth/gmail.readonly
-```
-
-Initial Calendar scopes:
-
-```text
-https://www.googleapis.com/auth/calendar.events.readonly
-https://www.googleapis.com/auth/calendar.freebusy
-```
-
-Future Gmail scopes:
-
-```text
-https://www.googleapis.com/auth/gmail.compose
-https://www.googleapis.com/auth/gmail.send
-```
-
-Future Calendar write scopes must be evaluated against the actual operations required.
-
-Do not request future write scopes during read-only development.
-
-Local callback:
-
-```text
-http://localhost:8000/api/v1/integrations/google/callback
-```
-
-## OAuth Credential Handling – Milestone 1
-
-Persistent encrypted token storage is deferred until Milestone 4.
-
-However, security must not be deferred.
-
-During Milestone 1:
-
-- Never expose client secrets or tokens to the browser or LLM.
-- Never log access or refresh tokens.
-- Use environment variables for OAuth client configuration.
-- Use an OS credential store such as macOS Keychain for temporary local refresh-token storage where appropriate.
-- Alternatively, use memory-only credentials and re-authorise after restart.
-- Do not introduce a custom `TOKEN_ENCRYPTION_KEY` infrastructure.
-- Do not store refresh tokens in plaintext files.
-- Document the temporary credential strategy.
-- Design the token-store interface so persistent encrypted storage can replace it in Milestone 4 without changing Google services.
-
-Persistent encrypted token storage, rotation and recovery belong to Milestone 4.
-
-## Google Maps Credentials
-
-Use separate browser and backend API keys.
-
-Environment variables:
-
-```bash
-NEXT_PUBLIC_GOOGLE_MAPS_API_KEY=
-GOOGLE_MAPS_SERVER_API_KEY=
-```
+- `NEXT_PUBLIC_GOOGLE_MAPS_API_KEY`
+- `NEXT_PUBLIC_GOOGLE_MAP_ID`
+- `GOOGLE_MAPS_SERVER_API_KEY`
 
 Browser key:
 
-- Restrict using HTTP referrers.
-- Restrict to required browser APIs.
-- Never treat it as a secret.
+- HTTP referrer restrictions.
+- Required browser APIs only.
+- Public browser configuration.
 
-Backend key:
+Server key:
 
-- Never expose through Next.js.
-- Restrict to required APIs.
-- Apply server IP restrictions when practical.
-- Configure billing and usage monitoring.
+- Places API (New) restriction.
+- Server-side restrictions where practical.
+- Never expose through frontend bundles.
 
-Do not print credentials during testing.
+The two API keys must be different.
 
-# 6. MCP Architecture
+Backend configuration must fail closed when credential separation requirements are violated.
 
-Use the official Python MCP SDK.
+---
 
-Before implementation, inspect the installed SDK version and current official documentation.
+# 7. OAuth and Environment Configuration
 
-Do not blindly upgrade an existing working SDK or introduce breaking changes.
+Environment configuration currently includes:
 
-Create independent MCP servers:
+- `IGRIS_GOOGLE_OAUTH_CLIENT_ID`
+- `IGRIS_GOOGLE_OAUTH_CLIENT_SECRET`
+- `IGRIS_GOOGLE_OAUTH_REDIRECT_URI`
+- `IGRIS_MODEL`
+- `SPECIALIST_MODEL`
+- `GOOGLE_OAUTH_ENVIRONMENT`
+- `NEXT_PUBLIC_GOOGLE_MAPS_API_KEY`
+- `GOOGLE_MAPS_SERVER_API_KEY`
+- `NEXT_PUBLIC_GOOGLE_MAP_ID`
+- `OPENAI_API_KEY`
+- `APP_TIMEZONE`
+- `IGRIS_LOCAL_API_TOKEN` supplied at runtime.
+
+Example model configuration:
+
+- Supervisor: `gpt-6.1-terra`
+- Specialist: `gpt-6-luna`
+
+Actual model identifiers must be validated against the configured provider before changing them.
+
+Do not print environment values.
+
+Use incremental OAuth authorisation.
+
+Do not request future write scopes prematurely.
+
+Persistent encrypted token storage remains deferred until Milestone 4.
+
+## OAuth security
+
+- Use OAuth state validation.
+- Protect against CSRF.
+- Never expose client secrets.
+- Never expose access or refresh tokens.
+- Never log credentials.
+- Use secure, HttpOnly cookies.
+- Apply appropriate SameSite and Secure settings.
+- Keep the BFF and backend authentication boundaries intact.
+
+---
+
+# 8. MCP Architecture and Permissions
+
+Use the installed official Python MCP SDK.
+
+Inspect the installed version before making changes.
+
+Independent MCP servers:
 
 - Gmail.
 - Calendar.
 - Documents.
 - Places.
 
-Each MCP server must implement:
+Each server must implement:
 
 - Typed input schemas.
 - Typed output schemas.
-- Async-compatible operations.
-- Authentication management.
+- Async operations.
 - Permission validation.
+- Authentication management.
 - Timeouts.
 - Error handling.
 - Structured logging.
-- Tool-level validation.
+- Input validation.
 
-Personal Agent consumes tools through its own MCP client layer.
+MCP tools must independently enforce permissions.
 
-The Supervisor must not receive unrestricted access to MCP servers or Google credentials.
+The Supervisor must not have unrestricted access to MCP servers.
 
-MCP tools must independently enforce permissions rather than relying on system prompts.
+## Permission enforcement
 
-Use the appropriate transport for local development. Prefer isolated local processes with stdio where suitable, or authenticated Streamable HTTP where a separate service boundary is needed.
+Permissions must be validated before tool handlers execute.
 
-# 7. Supervisor Evaluator
+Use the existing trusted registry and frozen execution scope.
 
-Every completed specialist task must be evaluated before finalisation.
+Preserve:
+
+- Exact permission grants.
+- Frozen task identity.
+- Frozen input scope.
+- Shared workflow budgets.
+- Private execution receipts.
+- Independent evidence verification.
+- Revision boundaries.
+
+Never rely solely on model prompts for authorisation.
+
+---
+
+# 9. Supervisor Evaluator
+
+Every completed specialist task must be evaluated.
 
 Evaluation criteria:
 
@@ -632,172 +664,175 @@ Evaluation criteria:
 - Completeness.
 - User intent satisfaction.
 
-Supervisor evaluation tools:
-
-- `evaluate_agent_task`
-- `get_agent_benchmark`
-- `get_agent_performance`
-
-## Evaluation Process
-
-```text
-User Request
-     ↓
-Supervisor
-     ↓
-Specialist Tool
-     ↓
-Specialist Execution
-     ↓
-Structured Report
-     ↓
-Supervisor Evaluator
-     ↓
-  ┌───────────────┐
-  │               │
-Accepted       Rejected
-  │               │
-  ↓               ↓
-Finalise       Revision
-                  │
-                  ↓
-             Specialist
-```
-
 The evaluator must:
 
-1. Validate the Pydantic report.
-2. Verify that required evidence exists.
-3. Check task completion.
-4. Inspect tool errors and warnings.
-5. Check permissions and policy compliance.
-6. Assess whether the result satisfies the original request.
+1. Validate structured reports.
+2. Verify required evidence.
+3. Check tool execution.
+4. Inspect warnings and errors.
+5. Validate permissions.
+6. Check the original user objective.
 7. Return a structured evaluation.
 
-Use deterministic validation wherever possible.
+Never accept unsupported claims simply because a specialist reports success.
 
-An LLM-based evaluator may assess semantic correctness, but must not replace deterministic checks.
+Keep deterministic validation wherever possible.
 
-Never accept unsupported claims simply because an agent reports success.
+Maintain regression tests.
 
-Maintain versioned evaluation datasets and regression tests.
+---
 
-# 8. Human Approval and Permissions
+# 10. Human Approval
 
-Classify tools into three categories.
+Classify operations as:
 
 **READ**
-
 - Search emails.
-- Read calendar.
+- Read emails.
+- Read calendar events.
 - Search Places.
 - Read documents.
 
 **PROPOSE**
-
-- Draft an email.
-- Prepare a calendar event.
-- Prepare financial transactions.
+- Draft emails.
+- Prepare calendar events.
 - Prepare external communications.
 
 **EXECUTE**
-
-- Send email.
+- Send emails.
 - Create or modify calendar events.
 - Send WhatsApp messages.
-- Perform financial transactions.
+- Financial transactions.
 
-Consequential execution requires explicit approval.
+Consequential operations require explicit approval for the exact proposed action and parameters.
 
-Approval must apply to the exact proposed action and parameters.
+Milestone 1 integrations remain read-only.
 
-Approval records should eventually include:
+Do not implement unrestricted execution.
 
-- Action ID.
-- User ID.
-- Requested action.
-- Target resource.
-- Proposed parameters.
-- Expiry.
-- Approval status.
-- Execution status.
+---
 
-Use LangGraph interrupts for human-in-the-loop workflows where appropriate.
+# 11. Frontend Architecture and UX
 
-During Milestone 1, keep the initial integrations read-only. Do not build a database-backed approval system prematurely.
-
-Future WhatsApp approval workflows belong to Milestone 5.
-
-# 9. Memory and RAG – Deferred
-
-**Do not implement Memory or RAG during Milestones 0–3.**
-
-Milestone 4 will introduce:
-
-- PostgreSQL for structured application data.
-- Qdrant for vector retrieval.
-- LlamaIndex for RAG orchestration where appropriate.
-- Persistent encrypted OAuth token storage.
-- Conversation history.
-- Long-term user memory.
-
-Memory categories:
-
-- User profile.
-- Preferences.
-- Professional history.
-- Projects.
-- Decisions.
-- Long-term facts.
-- Task history.
-
-Required capabilities:
-
-- Document ingestion.
-- Chunking.
-- Embedding generation.
-- Metadata filtering.
-- Semantic retrieval.
-- Hybrid search where beneficial.
-- Source references.
-- Memory update policies.
-- User-controlled memory.
-
-Do not store secrets or unnecessary sensitive information in semantic memory.
-
-# 10. Backend and Frontend Engineering
-
-## Backend
-
-- Python 3.12+.
-- FastAPI.
-- Pydantic v2.
-- Async-first design.
-- Async HTTP clients.
-- LangChain `create_agent`.
-- LangGraph.
-- MCP clients and servers.
-
-PostgreSQL, Qdrant and persistent application storage are deferred until Milestone 4.
-
-## Frontend
+Frontend:
 
 - Next.js App Router.
 - React.
 - TypeScript strict mode.
 - Responsive dashboard.
-- Streaming chat responses.
+- Chat interface.
 - Google Maps integration.
-- Structured agent execution status.
-- Specialist task progress.
-- Evidence and tool execution summaries.
-- Human approval interface when required.
+- Structured execution status.
 
-Use explicit API contracts between frontend and backend.
+The frontend must provide a natural assistant experience rather than presenting every message as a workflow execution.
 
-Never expose server-side secrets through Next.js public environment variables.
+## 11.1 Chat Interface
 
-# 11. Async, Concurrency and Threading Standards
+The chat UI must support:
+
+- Natural conversation.
+- General knowledge questions.
+- Actionable requests.
+- Conversation continuity.
+- OAuth Connect actions.
+- Pending request review and retry.
+- Loading and error states.
+- Structured specialist execution results.
+- TODO/task progress when an actual plan exists.
+- Tool execution status.
+- Evaluator-verified evidence.
+
+Never show fake execution progress.
+
+Do not display a completed task when the underlying model or workflow failed.
+
+## 11.2 Dashboard
+
+The dashboard should render:
+
+- Safe final workflow status.
+- TODO progress.
+- Tool statuses.
+- Evaluator-verified evidence only.
+- Integration connection states.
+- Relevant Places results.
+- Clear errors and retry opportunities.
+
+Never expose:
+
+- Private receipts.
+- Internal credentials.
+- OAuth tokens.
+- Unverified evidence.
+- Raw internal model reasoning.
+
+## 11.3 Inline Places Results
+
+When a Places request succeeds:
+
+- Render the relevant structured place results inline in the conversation.
+- Display verified location information.
+- Connect the result to the interactive map.
+- Synchronise map markers and selected results.
+- Support place detail panels.
+- Preserve attribution.
+
+Do not render fabricated or unverified places.
+
+If a Places operation fails, display a useful, safe error instead of an empty success response.
+
+## 11.4 Google Maps UI
+
+The map must:
+
+- Load lazily.
+- Use the configured Map ID.
+- Use Advanced Markers.
+- Handle missing browser configuration.
+- Handle API failures.
+- Support responsive layouts.
+- Display markers only for valid structured results.
+
+Do not require the map to be permanently populated. It should populate when a successful location search returns results.
+
+## 11.5 OAuth UI
+
+When an integration is disconnected:
+
+- Display an appropriate Connect action.
+- Open the trusted authorisation flow.
+- Preserve the original request.
+- Return to the dashboard after authorisation.
+- Allow explicit retry.
+
+Do not silently lose the user's pending request.
+
+## 11.6 Frontend Security
+
+Use Next.js as a controlled Backend-for-Frontend.
+
+The browser must never receive:
+
+- Google OAuth client secrets.
+- OAuth access tokens.
+- Refresh tokens.
+- OpenAI API keys.
+- Server-side Maps keys.
+- Private workflow receipts.
+
+Only the public Maps configuration may be exposed.
+
+Keep server-only code and credentials on the server. Prefer Server Components by default and restrict Client Components to interactive UI requirements.
+
+Reference:
+https://nextjs.org/docs/app/getting-started/server-and-client-components
+
+Reference:
+https://nextjs.org/docs/app/guides/environment-variables
+
+---
+
+# 12. Async and Performance Standards
 
 Async-first development is mandatory.
 
@@ -811,49 +846,109 @@ Use:
 - Explicit timeouts.
 - Cancellation handling.
 
-Use `asyncio.to_thread` for suitable blocking I/O.
+Use `asyncio.to_thread` for appropriate blocking I/O.
 
-Use process workers for CPU-intensive OCR and image processing when necessary.
+Avoid unbounded parallel requests.
 
-Never block the FastAPI event loop with synchronous network calls or expensive processing.
-
-Avoid unbounded parallel API calls.
-
-Use concurrency limits, retry policies and backoff.
+Use concurrency limits and bounded retries.
 
 Never retry non-idempotent actions blindly.
 
-Background tasks must have observable lifecycle and error reporting.
+All background work must have observable lifecycle and failure reporting.
 
-# 12. Security and Privacy
+---
+
+# 13. Security and Privacy
 
 - Never commit secrets.
+- Keep `.env` ignored.
 - Maintain `.env.example`.
-- Keep actual environment files in `.gitignore`.
-- Never expose OAuth tokens to the frontend or LLM.
-- Never log email bodies or sensitive financial data.
+- Never expose OAuth tokens.
+- Never expose server-side Maps credentials.
+- Never log email bodies.
+- Never log precise user location unnecessarily.
 - Apply least-privilege permissions.
-- Validate external tool inputs.
-- Treat email and document contents as untrusted.
+- Validate external inputs.
+- Treat emails, documents and Places content as untrusted.
 - Protect against prompt injection.
-- Never execute arbitrary shell commands from agent-generated content.
-- Keep audit logs for external actions.
+- Never execute arbitrary model-generated shell commands.
+- Preserve audit metadata.
 - Apply API rate limits.
 - Validate file types and sizes.
-- Require human approval for consequential actions.
-- Never print actual secret values in test reports.
+- Require human approval for consequential operations.
 
-Database-backed security and encryption infrastructure will be introduced with Milestone 4.
+Do not weaken security to make the UI appear functional.
 
-# 13. Mandatory Codex Skills
+---
 
-Before implementation, inspect the skills in:
+# 14. Testing and Verification
 
-```text
-.agents/skills/
-```
+All claims must be supported by actual execution results.
 
-Available skills:
+Backend checks:
+
+- `uv lock --check`
+- `uv run pytest -q`
+- `uv run ruff check .`
+
+Frontend checks:
+
+- `npm run typecheck`
+- `npm run lint`
+- `npm test`
+- `npm run build`
+
+Also run:
+
+- `git diff --check`
+- Relevant integration tests.
+- Security regression tests.
+- OAuth flow tests.
+- Places permission tests.
+- Supervisor conversational-path tests.
+- Supervisor actionable-request tests.
+- Evaluator acceptance and rejection tests.
+
+## Required conversation regression tests
+
+Test at minimum:
+
+1. `Hi there` → natural greeting, no task plan.
+2. `How are you?` → natural response, no tools.
+3. `What is RAG?` → direct answer, no specialist.
+4. `Check my email` without OAuth → Gmail Connect action.
+5. `Check my email` with OAuth → actual read-only Gmail workflow.
+6. `Find a coffee shop near me` without location consent → request consent or manual locality.
+7. Nearby search with consent → trusted coordinates and Places execution.
+8. Failed model invocation → failed status.
+9. Failed Places request → safe error.
+10. Successful Places request → verified results and inline UI.
+11. Follow-up request → preserve available conversation context.
+12. Evaluator rejection → no false success.
+
+## Manual browser acceptance
+
+Automated tests cannot replace browser verification.
+
+Manually inspect:
+
+- Chat behaviour.
+- OAuth connection.
+- Pending request recovery.
+- Map loading.
+- Advanced Markers.
+- Place result synchronisation.
+- Place detail panels.
+- Responsive layout.
+- Error and fallback states.
+
+---
+
+# 15. Codex Skills and Workflow
+
+Before implementation inspect `.agents/skills/`.
+
+Available skills include:
 
 - `python-async-engineering`
 - `fastapi-backend-engineering`
@@ -863,558 +958,212 @@ Available skills:
 - `python-concurrency-threading`
 - `agent-testing-evaluation`
 
-## Skill Selection Rules
-
-Codex must automatically select the skills most relevant to the current task.
-
-Examples:
-
-| Task | Skills |
-|---|---|
-| Agent orchestration | langgraph-agent-orchestration |
-| MCP server development | mcp-server-engineering |
-| FastAPI endpoints | fastapi-backend-engineering |
-| Async integrations | python-async-engineering |
-| Threading and OCR | python-concurrency-threading |
-| Next.js UI | nextjs-frontend-engineering |
-| Agent evaluation | agent-testing-evaluation |
-
-Read additional skills when the task spans multiple areas.
-
-Do not load unrelated skills unnecessarily.
-
-## Mandatory Workflow
+Load relevant skills only.
 
 For every task:
 
-1. Read relevant `SKILL.md` files.
-2. Inspect existing project code.
-3. Verify installed dependency versions.
-4. Consult official documentation through Context7 when appropriate.
-5. Design before implementation.
-6. Implement incrementally.
-7. Run relevant tests.
-8. Report actual verification results.
+1. Read this AGENTS.md.
+2. Inspect repository status.
+3. Read relevant skills.
+4. Inspect existing code.
+5. Verify installed dependency versions.
+6. Consult official documentation when necessary.
+7. Produce a design and implementation plan.
+8. Identify risks.
+9. Implement incrementally.
+10. Run relevant tests.
+11. Update documentation.
+12. Report actual results.
 
-Do not invent framework APIs or use deprecated methods.
+Do not invent framework APIs.
 
 Do not modify unrelated code.
 
-# 14. Project Milestones and Development Phases
-
-Development must follow the milestones below.
-
-Do not start a later milestone until its predecessor meets its acceptance criteria.
-
 ---
 
-## MILESTONE 0 – Project Foundation
+# 16. Project Milestones
 
-**Goal:** Establish the repository and local development environment.
+## Milestone 0 — Foundation
 
-### Phase 0.1 – Repository Setup
+Completed.
 
-- Create backend and frontend structures.
-- Configure Git.
-- Configure environment templates.
-- Add project documentation.
-- Verify repository-level Codex skills.
+## Milestone 1 — Supervisor and Personal Agent
 
-### Phase 0.2 – Backend Foundation
+### Phase 1.1–1.4
+Agent contracts, Supervisor, Personal Agent and Evaluator.
 
-- Configure Python.
-- Configure FastAPI.
-- Configure Pydantic v2.
-- Add application configuration.
-- Add structured logging.
-- Add health endpoints.
+Implemented.
 
-### Phase 0.3 – Frontend Foundation
+### Phase 1.5
+Google OAuth.
 
-- Configure Next.js.
-- Configure TypeScript strict mode.
-- Create dashboard shell.
-- Configure backend API communication.
-- Add basic chat interface.
+Implemented; live account acceptance remains dependent on human verification.
 
-### Phase 0.4 – Local Development
+### Phase 1.6
+Gmail MCP.
 
-- Configure local development commands.
-- Configure service health checks.
-- Document environment variables.
-- Verify backend and frontend startup.
+Implemented; live account acceptance remains outstanding.
 
-**Explicitly deferred:**
+### Phase 1.7
+Calendar MCP.
 
-- PostgreSQL.
-- Qdrant.
-- Database migrations.
-- Database-backed LangGraph persistence.
-- Custom encryption infrastructure.
+Implemented; live account acceptance remains outstanding.
 
-### Milestone 0 Acceptance Criteria
+### Phase 1.8
+Google Documents integration.
 
-- Backend starts successfully.
-- Frontend starts successfully.
-- Frontend communicates with backend.
-- Environment configuration is validated.
-- Basic automated tests pass.
-- Local development documentation is complete.
+Implemented for supported Google Documents operations.
 
----
+Local PDF/DOCX/OCR capabilities remain outstanding.
 
-## MILESTONE 1 – Igris Supervisor and Personal Agent
+### Phase 1.9
+Google Maps and Places.
 
-**Goal:** Build the first complete agentic workflow.
+Implemented.
 
-### Phase 1.1 – Agent Contracts and Runtime Context
+Live browser map and Advanced Marker verification remain outstanding.
 
-- Define Pydantic request schemas.
-- Define Pydantic response schemas.
-- Define shared runtime context.
-- Implement structured specialist reports.
-- Implement task status handling.
-- Implement evidence references.
-- Implement tool execution metadata.
-- Add timezone-aware runtime information.
+### Phase 1.10
+Integration and Acceptance.
 
-### Phase 1.2 – Igris Supervisor
+Implemented continuation includes:
 
-- Implement Supervisor using LangChain `create_agent`.
-- Configure Pydantic structured output.
-- Add task planning.
-- Add specialist tool registration.
-- Add execution limits.
-- Add error handling.
-- Add structured response handling.
-- Add observable execution traces.
+- Natural greetings without unnecessary planning.
+- Bounded tool-free general conversation.
+- Honest model failure reporting.
+- Fixed incremental OAuth Connect actions.
+- Dashboard return after OAuth.
+- Pending request preservation.
+- Explicit location consent.
+- Browser-supplied coordinates bound into server-owned nearby-search scope; manual localities use text search.
+- Inline Places search projections gated on receipt/evidence checks; details, hours and photos currently use separate UI requests.
+- Structured safe Places errors.
+- Safe operational logs.
+- Local-host and cookie continuity improvements.
+- Updated manual testing documentation.
 
-### Phase 1.3 – Personal Agent
+Latest reported automated verification:
 
-- Implement Personal Agent using `create_agent`.
-- Expose Personal Agent as a Supervisor tool.
-- Implement its independent MCP client registry.
-- Connect specialist tools.
-- Implement structured result reporting.
-- Add permissions and tool validation.
+- Backend: 287 passed.
+- Ruff lint: passed.
+- Frontend TypeScript: passed.
+- Frontend tests: 9 passed.
+- Frontend lint: passed.
+- Production build: passed.
+- Dependency checks: passed.
+- `git diff --check`: passed at the time of that earlier report; rerun for the current worktree.
 
-### Phase 1.4 – Supervisor Evaluator
+Known outstanding items:
 
-- Implement `evaluate_agent_task`.
-- Implement `get_agent_benchmark`.
-- Implement `get_agent_performance`.
-- Add deterministic evaluation rules.
-- Add evidence validation.
-- Add acceptance and revision logic.
-- Add regression tests.
-- Test failed and incomplete specialist reports.
+- Live OAuth consent and account testing.
+- Live Gmail/Calendar/Documents retrieval.
+- Browser visual map verification.
+- Local PDF/DOCX/OCR implementation.
+- Complete Milestone 1 acceptance.
 
-### Phase 1.5 – Google OAuth
+**Do not start Milestone 2 until Milestone 1 is formally accepted.**
 
-- Configure Google Cloud project.
-- Enable Gmail API.
-- Enable Calendar API.
-- Configure OAuth client.
-- Implement OAuth consent flow.
-- Implement callback endpoint.
-- Implement scope management.
-- Implement token refresh.
-- Implement secure temporary local credential handling.
-- Test token revocation.
+## Milestone 2 — Career and Coding Agents
 
-Do not implement custom persistent encryption or database-backed token storage.
+Deferred.
 
-### Phase 1.6 – Gmail MCP
-
-- Implement email search.
-- Implement email retrieval.
-- Implement thread retrieval.
-- Implement unread email listing.
-- Implement email categorisation.
-- Implement thread summaries.
-- Implement attachment metadata.
-- Implement attachment retrieval.
-- Verify read-only permissions.
-
-### Phase 1.7 – Calendar MCP
-
-- Implement event listing.
-- Implement event retrieval.
-- Implement free/busy checks.
-- Implement scheduling suggestions.
-- Implement timezone handling.
-- Add approval architecture for future write operations.
-
-### Phase 1.8 – Document Intelligence
-
-- Implement PDF extraction.
-- Implement DOCX extraction.
-- Implement OCR.
-- Implement table extraction.
-- Implement metadata extraction.
-- Preserve source references.
-- Test scanned documents and attachments.
-
-### Phase 1.9 – Google Maps and Places
-
-- Enable Maps JavaScript API.
-- Enable Places API (New).
-- Configure separate browser and server keys.
-- Implement Places MCP tools.
-- Implement structured map responses.
-- Build interactive Next.js map.
-- Display agent search results as markers.
-- Implement place detail panels.
-- Verify attribution and API restrictions.
-
-### Phase 1.10 – Integration and Acceptance
-
-- Test Supervisor delegation.
-- Test Personal Agent execution.
-- Test MCP tool integration.
-- Test evaluator acceptance.
-- Test evaluator rejection.
-- Test revision workflows.
-- Test human approval boundaries.
-- Test Google OAuth.
-- Test Gmail search and retrieval.
-- Test Calendar retrieval and availability.
-- Test document extraction.
-- Test OCR.
-- Test Places search.
-- Test map rendering.
-- Test timezone handling.
-- Run security and regression tests.
-
-### Milestone 1 Acceptance Criteria
-
-A user can ask Igris to:
-
-1. Find important emails.
-2. Categorise relevant emails.
-3. Read email attachments.
-4. Retrieve upcoming calendar events.
-5. Check calendar availability.
-6. Identify scheduling conflicts.
-7. Read PDF and DOCX documents.
-8. Search Google Places.
-9. Display locations on an interactive map.
-
-The Supervisor must delegate tasks to Personal Agent, receive validated structured reports, evaluate results and only then finalise responses.
-
-All initial Google integrations must respect read-only permissions.
-
----
-
-## MILESTONE 2 – Career and Coding Agents
-
-**Goal:** Build professional and engineering assistance.
-
-### Phase 2.1 – Career Agent
+### Phase 2.1 — Career Agent
 
 - Job discovery.
 - Job relevance evaluation.
-- Gmail job alert monitoring.
+- Job alert monitoring.
 - CV analysis.
 - CV updates and versioning.
 - Application tracking.
 - Interview preparation.
-- Career counselling.
-- Job market research.
+- Career research.
 
-### Phase 2.2 – Coding Agent
+### Phase 2.2 — Coding Agent
 
-- Project repository analysis.
+- Repository analysis.
 - GitHub integration.
 - Codebase search.
 - Implementation planning.
 - Code review.
 - Test execution.
 - Pull request preparation.
-- Development task tracking.
 
-### Phase 2.3 – Evaluation
+### Phase 2.3 — Evaluation
 
-- Career evaluation benchmarks.
-- Coding evaluation benchmarks.
+- Career benchmarks.
+- Coding benchmarks.
 - Specialist permissions.
 - Tool execution validation.
-- Regression testing.
 
-### Acceptance Criteria
+## Milestone 3 — Finance Agent
 
-Igris can assist with job opportunities, career development, CV maintenance and software engineering projects.
+Deferred.
 
-External job applications and consequential repository changes require appropriate approval.
+## Milestone 4 — Memory, RAG and Persistent Infrastructure
 
----
+Deferred.
 
-## MILESTONE 3 – Finance Agent
+Includes:
 
-**Goal:** Implement personal financial intelligence.
+- PostgreSQL.
+- Qdrant.
+- Persistent LangGraph checkpoints.
+- Encrypted OAuth token storage.
+- Long-term memory.
+- RAG.
+- LlamaIndex where appropriate.
 
-### Phase 3.1 – Financial Tracking
+## Milestone 5 — WhatsApp Communication
 
-- Income tracking.
-- Expense categorisation.
-- Transaction recording.
-- Account balance tracking.
-- Salary records.
+Deferred.
 
-### Phase 3.2 – Budget Management
+## Milestone 6 — Voice Assistant
 
-- Budget management.
-- Monthly balance sheet.
-- Savings targets.
-- Salary allocation.
-- Financial summaries.
+Deferred.
 
-### Phase 3.3 – Reminders
+## Milestone 7 — Reliability and Hardening
 
-- Financial reminders.
-- Savings reminders.
-- Budget evaluation.
-- Monthly reports.
-- Spending analysis.
-
-### Phase 3.4 – Finance MCP
-
-- Financial MCP tools.
-- Ledger validation.
-- Budget calculations.
-- Approval requirements for transactions.
-
-### Acceptance Criteria
-
-Igris can maintain a reliable personal financial ledger and produce accurate financial reports.
-
-Never initiate financial transfers autonomously.
+Deferred.
 
 ---
 
-## MILESTONE 4 – Memory, RAG and Persistent Infrastructure
+# 17. Milestone Scope Enforcement
 
-**Goal:** Introduce long-term memory and persistent application infrastructure.
+The current authorised milestone remains:
 
-This milestone introduces the database and encryption infrastructure deliberately deferred from Milestone 0 and Milestone 1.
+**Milestone 1 — Supervisor and Personal Agent.**
 
-### Phase 4.1 – Database Infrastructure
+Codex must not begin Milestones 2–7 unless explicitly authorised and all predecessor acceptance gates have passed.
 
-- Configure PostgreSQL.
-- Configure SQLAlchemy async.
-- Configure Alembic migrations.
-- Implement database schemas.
-- Configure database backups.
-- Implement persistence for application records.
-- Integrate LangGraph checkpoint persistence.
+Do not silently expand scope.
 
-### Phase 4.2 – Secure Credential Storage
+Do not introduce PostgreSQL, Qdrant, persistent encrypted storage or RAG before Milestone 4.
 
-- Implement `TOKEN_ENCRYPTION_KEY`.
-- Implement authenticated encryption for OAuth refresh tokens.
-- Implement token encryption and decryption.
-- Implement key rotation.
-- Implement recovery procedures.
-- Migrate temporary OAuth credentials safely.
-- Test token lifecycle and revocation.
+Do not implement local PDF/DOCX/OCR without explicit scope approval.
 
-Never lose existing OAuth credentials during migration.
-
-### Phase 4.3 – Long-Term Memory
-
-- User profile.
-- Preferences.
-- Conversation summaries.
-- Project context.
-- Historical decisions.
-- Long-term facts.
-- Memory update policies.
-
-### Phase 4.4 – RAG
-
-- Configure Qdrant.
-- Configure embedding models.
-- Implement document ingestion.
-- Implement chunking.
-- Implement vector indexing.
-- Implement metadata filtering.
-- Implement semantic retrieval.
-- Implement hybrid search.
-- Preserve source references.
-
-Use LlamaIndex where appropriate for RAG orchestration.
-
-### Phase 4.5 – Memory Evaluation
-
-- Retrieval evaluation.
-- Memory accuracy.
-- Relevance scoring.
-- Source attribution.
-- Memory update validation.
-- User-controlled memory operations.
-
-### Acceptance Criteria
-
-Igris can retrieve relevant personal context and documents across conversations, persist application data safely and manage encrypted credentials.
+If a requirement cannot be completed within the current milestone, document the dependency and propose a separate phase.
 
 ---
 
-## MILESTONE 5 – WhatsApp Communication
+# 18. Git and Change Management
 
-**Goal:** Enable notifications and human approval through WhatsApp.
-
-### Phase 5.1
-
-- WhatsApp Business Platform integration.
-- Notification service.
-- Message templates.
-- Delivery status.
-
-### Phase 5.2
-
-- Approval notifications.
-- Approval responses.
-- Rejection responses.
-- Action status notifications.
-
-### Phase 5.3
-
-- Retry handling.
-- Audit records.
-- Message delivery monitoring.
-- Approval expiry.
-
-### Acceptance Criteria
-
-Igris can notify the user and obtain explicit approval for supported consequential actions.
-
----
-
-## MILESTONE 6 – Voice Assistant
-
-**Goal:** Build natural speech-to-speech interaction.
-
-### Phase 6.1 – Audio Input
-
-- Microphone input.
-- Speech activity detection.
-- Streaming STT.
-- LLM streaming.
-
-### Phase 6.2 – Audio Output
-
-- Streaming TTS.
-- Audio playback.
-- Barge-in handling.
-- Interruption management.
-
-### Phase 6.3 – Latency Optimisation
-
-- End-of-turn detection.
-- Streaming optimisation.
-- Latency profiling.
-- Voice conversation testing.
-
-**Target:** Begin audible response approximately 1–1.5 seconds after the user finishes speaking under defined test conditions.
-
-Measure actual end-of-speech-to-first-audio latency at p50, p90 and p95.
-
-Do not claim the target has been achieved without measurements.
-
----
-
-## MILESTONE 7 – Reliability and Hardening
-
-**Goal:** Make Igris reliable for daily personal use.
-
-### Phase 7.1 – Security
-
-- Security review.
-- Permission audit.
-- OAuth lifecycle testing.
-- Credential rotation.
-- Data privacy review.
-
-### Phase 7.2 – Agent Reliability
-
-- Agent evaluation suite.
-- Regression testing.
-- Failure recovery.
-- Checkpoint recovery.
-- Approval workflow testing.
-
-### Phase 7.3 – Performance
-
-- Latency profiling.
-- Resource monitoring.
-- Concurrency testing.
-- Logging and observability.
-- Local resource optimisation.
-
-### Phase 7.4 – Deployment
-
-- Local deployment documentation.
-- Backup and restore.
-- Recovery procedures.
-- User-controlled settings.
-- Operational documentation.
-
-### Acceptance Criteria
-
-All critical integrations, approval flows, memory operations and agent workflows pass their defined reliability and security tests.
-
-# 15. Development Workflow and Codex Rules
-
-For every milestone and phase:
-
-1. Inspect the repository.
-2. Read AGENTS.md.
-3. Select relevant skills automatically.
-4. Review official documentation.
-5. Verify installed package versions.
-6. Produce an implementation plan.
-7. Identify dependencies and risks.
-8. Break implementation into small phases.
-9. Implement one phase at a time.
-10. Run unit tests.
-11. Run integration tests.
-12. Run security checks.
-13. Update documentation.
-14. Report completed work and remaining issues.
-
-## Implementation Rules
-
-- Do not silently skip phases.
-- Do not mark a phase complete until its acceptance criteria pass.
-- Do not implement future milestone functionality prematurely.
-- Do not introduce unnecessary dependencies.
-- Do not overwrite existing working configuration without justification.
-- Do not invent API methods or package interfaces.
-- Do not claim tests passed without executing them.
-- Do not expose credentials in terminal output.
-- Do not modify unrelated code.
-- Keep changes small and reviewable.
-- Prefer reusable services and typed contracts.
-- Maintain compatibility with the existing project architecture.
-
-## Milestone Scope Enforcement
-
-The current active milestone is:
-
-**Milestone 1 – Igris Supervisor and Personal Agent.**
-
-Codex must not begin implementing Milestones 2–7 unless explicitly instructed.
-
-PostgreSQL, Qdrant, persistent encrypted token storage and RAG are deferred until Milestone 4.
-
-If a future feature requires deferred infrastructure, explain the dependency and propose a temporary safe alternative rather than silently implementing the future milestone.
+- Preserve existing uncommitted work.
+- Never discard user changes.
+- Inspect `git status` before editing.
+- Avoid unrelated formatting changes.
+- Do not create commits unless explicitly authorised.
+- Do not reset, clean or force-push.
+- Report the current branch and HEAD.
+- Report modified and untracked files.
 
 ---
 
 # Final Engineering Principle
 
-**Igris must be an assistant that takes reliable actions, not merely a chatbot that generates plausible answers.**
+**Igris must feel like a natural personal assistant while operating on a secure, verifiable agent architecture.**
 
-Every agent must be independently testable. Every tool must enforce its permissions. Every important result must be evaluated. Every consequential action must have an appropriate human approval boundary.
+A user should be able to say hello and receive a natural greeting, ask a question and receive an answer, or request an action and have Igris execute it through the correct specialist.
 
-Build incrementally, measure reliability and never sacrifice security for autonomy.
+Every tool must enforce permissions. Every important result must be verified. Every consequential action must have an appropriate human approval boundary.
+
+Build incrementally. Measure reliability. Never sacrifice security for autonomy.

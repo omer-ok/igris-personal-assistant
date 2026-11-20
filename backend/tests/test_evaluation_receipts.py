@@ -1,6 +1,7 @@
 """Trust-boundary regressions for the evaluator's in-memory receipts."""
 
 import asyncio
+import hashlib
 from datetime import UTC, datetime
 from typing import Any
 
@@ -135,6 +136,73 @@ async def test_shared_budget_is_atomic_for_parallel_tool_attempts():
 
 
 @pytest.mark.asyncio
+async def test_every_over_limit_attempt_is_receipted_without_running_the_handler():
+    invoked: list[str] = []
+
+    async def lookup(query: Query) -> Output:
+        invoked.append(query.value)
+        return Output(value=query.value)
+
+    budget = ToolCallBudget(10)
+    bound = registry(lookup).bind(context(), lambda: NOW, max_calls=1, budget=budget)
+    await bound.tools[0].ainvoke({"value": "first"})
+    for value in ("second", "third", "fourth"):
+        with pytest.raises(RegistryToolError, match="CALL_LIMIT"):
+            await bound.tools[0].ainvoke({"value": value})
+
+    assert invoked == ["first"]
+    assert len(bound.receipts) == 4
+    assert [receipt.metadata.status for receipt in bound.receipts] == [
+        ToolExecutionStatus.SUCCEEDED,
+        ToolExecutionStatus.DENIED,
+        ToolExecutionStatus.DENIED,
+        ToolExecutionStatus.DENIED,
+    ]
+    assert [
+        receipt.metadata.failure.code if receipt.metadata.failure else None
+        for receipt in bound.receipts
+    ] == [
+        None,
+        "CALL_LIMIT",
+        "CALL_LIMIT",
+        "CALL_LIMIT",
+    ]
+    assert budget.used == 4
+
+
+@pytest.mark.asyncio
+async def test_scope_authorization_is_attested_before_the_handler_runs():
+    authorized: list[str] = []
+    handled: list[str] = []
+
+    async def lookup(query: Query) -> Output:
+        handled.append(query.value)
+        return Output(value=query.value)
+
+    async def allow(spec, query):
+        authorized.append(query.value)
+        assert handled == []
+        return spec.name == "lookup" and query.value == "allowed"
+
+    bound = registry(lookup).bind(context(), lambda: NOW, tool_input_authorizer=allow)
+    await bound.tools[0].ainvoke({"value": "allowed"})
+
+    receipt = bound.receipts[0]
+    assert authorized == ["allowed"]
+    assert handled == ["allowed"]
+    assert receipt.authorization is not None
+    assert receipt.authorization.authorized is True
+    assert receipt.authorization.task_id == "task-1"
+    assert receipt.authorization.conversation_id == "conv-1"
+    assert receipt.authorization.tool_name == "lookup"
+    assert receipt.authorization.required_permission == READ
+    assert (
+        receipt.authorization.input_sha256
+        == hashlib.sha256(receipt.input_json.encode("utf-8")).hexdigest()
+    )
+
+
+@pytest.mark.asyncio
 async def test_scope_denied_and_timeout_suppression_never_run_handler():
     invoked: list[str] = []
 
@@ -198,6 +266,31 @@ async def test_scope_authorizer_cannot_swallow_caller_cancellation():
     with pytest.raises(asyncio.CancelledError):
         await running
     assert invoked == []
+    assert bound.receipts[0].metadata.status == ToolExecutionStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_cancelled_handler_is_not_reported_as_success_or_reversed():
+    started = asyncio.Event()
+    side_effects: list[str] = []
+
+    async def handler(query: Query) -> Output:
+        side_effects.append(query.value)
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # A remote operation may already have happened.  Suppressing the
+            # exception here must not turn the registry receipt into success.
+            return Output(value=query.value)
+
+    bound = registry(handler).bind(context(), lambda: NOW)
+    running = asyncio.create_task(bound.tools[0].ainvoke({"value": "external-effect"}))
+    await asyncio.wait_for(started.wait(), 1)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    assert side_effects == ["external-effect"]
     assert bound.receipts[0].metadata.status == ToolExecutionStatus.CANCELLED
 
 

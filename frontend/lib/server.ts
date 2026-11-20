@@ -2,7 +2,10 @@ import "server-only";
 
 /** The foundation only talks to a local backend selected by its operator. */
 export function backendUrl(path: string): URL {
-  const raw = process.env.IGRIS_BACKEND_URL || "http://127.0.0.1:8000";
+  // Keep the browser OAuth cookie on the same host as the local UI. Cookies
+  // are host-only (ports do not matter), so localhost must not silently turn
+  // into 127.0.0.1 for the authorization redirect/BFF round trip.
+  const raw = process.env.IGRIS_BACKEND_URL || "http://localhost:8000";
   const url = new URL(raw);
   if (url.protocol !== "http:" || !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
       url.username || url.password || url.pathname !== "/" || url.search || url.hash) {

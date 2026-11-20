@@ -16,7 +16,13 @@ from pydantic import Field, ValidationError
 
 from app.contracts import AgentTaskRequest, TaskStatus
 from app.runtime import TrustedAccessContext, build_runtime_context
-from app.supervisor import ModelSettings, Supervisor, SupervisorLimits, create_openai_model
+from app.supervisor import (
+    ModelSettings,
+    SpecialistModelSettings,
+    Supervisor,
+    SupervisorLimits,
+    create_openai_model,
+)
 
 
 class ScriptedChatModel(FakeMessagesListChatModel):
@@ -96,6 +102,7 @@ def request_and_context():
 
 def test_model_configuration_is_external_and_retries_are_disabled(monkeypatch):
     monkeypatch.setenv("IGRIS_MODEL", "sample-model")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key-not-a-real-secret")
     settings = ModelSettings()
     captured = {}
 
@@ -105,15 +112,31 @@ def test_model_configuration_is_external_and_retries_are_disabled(monkeypatch):
 
     monkeypatch.setattr("app.supervisor.model.ChatOpenAI", fake_provider)
     create_openai_model(settings)
-    assert captured == {
-        "model": "sample-model",
-        "timeout": 30.0,
-        "max_retries": 0,
-        "store": False,
-    }
+    assert captured["model"] == "sample-model"
+    assert captured["timeout"] == 30.0
+    assert captured["max_retries"] == 0
+    assert captured["store"] is False
+    assert captured["use_responses_api"] is True
+    assert captured["api_key"].get_secret_value() == "test-openai-key-not-a-real-secret"
     monkeypatch.delenv("IGRIS_MODEL")
+    monkeypatch.delenv("OPENAI_API_KEY")
     with pytest.raises(ValidationError):
         ModelSettings()
+
+
+def test_specialist_model_uses_its_distinct_server_only_name(monkeypatch):
+    monkeypatch.setenv("SPECIALIST_MODEL", "specialist-test-model")
+    monkeypatch.setenv("IGRIS_MODEL_TIMEOUT_SECONDS", "12")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key-not-a-real-secret")
+    settings = SpecialistModelSettings()
+    assert settings.model == "specialist-test-model"
+    assert settings.model_timeout_seconds == 12
+    assert settings.openai_api_key is not None
+    monkeypatch.delenv("SPECIALIST_MODEL")
+    monkeypatch.delenv("IGRIS_MODEL_TIMEOUT_SECONDS")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    with pytest.raises(ValidationError):
+        SpecialistModelSettings()
 
 
 @pytest.mark.parametrize(
