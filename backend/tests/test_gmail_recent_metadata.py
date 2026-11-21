@@ -84,25 +84,41 @@ class ScriptedModel(FakeMessagesListChatModel):
         return self
 
 
+def supervisor_responses(objective, expected_output):
+    return [
+        AIMessage(
+            content=json.dumps(
+                {
+                    "objective": objective,
+                    "steps": [{"description": objective, "expected_output": expected_output}],
+                }
+            )
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "call_personal_agent",
+                    "args": {
+                        "objective": objective,
+                        "instructions": objective,
+                        "expected_output": expected_output,
+                    },
+                    "id": "delegate",
+                    "type": "tool_call",
+                }
+            ],
+        ),
+        AIMessage(content=json.dumps({"summary": "The authorized lookup was attempted."})),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_recent_messages_through_supervisor_specialist_mcp_and_evaluator(monkeypatch):
     objective = "Show my latest 5 Gmail emails"
     models = iter(
         [
-            ScriptedModel(
-                responses=[
-                    AIMessage(
-                        content=json.dumps(
-                            {
-                                "objective": objective,
-                                "steps": [
-                                    {"description": objective, "expected_output": "Gmail metadata"}
-                                ],
-                            }
-                        )
-                    )
-                ]
-            ),
+            ScriptedModel(responses=supervisor_responses(objective, "Gmail metadata")),
             ScriptedModel(
                 responses=[
                     AIMessage(
@@ -156,7 +172,10 @@ async def test_recent_messages_through_supervisor_specialist_mcp_and_evaluator(m
         )
         result = await service.execute(objective=objective, browser_session_id=SESSION)
         assert result.status == TaskStatus.COMPLETED
-        assert all(value in result.message for value in ("Fixture Sender", "Fixture Subject", "m1"))
+        assert result.message == "I found 1 email. You can view it in your Email workspace."
+        assert all(
+            value not in result.message for value in ("Fixture Sender", "Fixture Subject", "m1")
+        )
         assert result.email is not None
         assert len(result.email.messages) == 1
         assert result.email.messages[0].sender == "Fixture Sender"
@@ -174,27 +193,14 @@ async def test_selected_email_followup_uses_only_session_bound_verified_identifi
     followup = "Read this email (selected Gmail message ID: m1)"
 
     def planner(text):
-        return ScriptedModel(
-            responses=[
-                AIMessage(
-                    content=json.dumps(
-                        {
-                            "objective": text,
-                            "steps": [{"description": text, "expected_output": "Gmail result"}],
-                        }
-                    )
-                )
-            ]
-        )
+        return ScriptedModel(responses=supervisor_responses(text, "Gmail result"))
 
     def specialist(name, args):
         return ScriptedModel(
             responses=[
                 AIMessage(
                     content="",
-                    tool_calls=[
-                        {"name": name, "args": args, "id": "fixture", "type": "tool_call"}
-                    ],
+                    tool_calls=[{"name": name, "args": args, "id": "fixture", "type": "tool_call"}],
                 ),
                 AIMessage(content=json.dumps({"summary": "Retrieved."})),
             ]
@@ -263,6 +269,7 @@ async def test_selected_email_followup_uses_only_session_bound_verified_identifi
         )
         assert selected.status == TaskStatus.COMPLETED
         assert selected.email and selected.email.messages[0].body_text == "Hello from the fixture."
+        assert "Hello from the fixture." not in selected.message
         assert paths == [
             "/gmail/v1/users/me/messages",
             "/gmail/v1/users/me/messages/m1",
@@ -275,20 +282,7 @@ async def test_recent_messages_missing_grant_returns_reconnect_through_workflow(
     objective = "Show my latest 5 Gmail emails"
     models = iter(
         [
-            ScriptedModel(
-                responses=[
-                    AIMessage(
-                        content=json.dumps(
-                            {
-                                "objective": objective,
-                                "steps": [
-                                    {"description": objective, "expected_output": "Gmail metadata"}
-                                ],
-                            }
-                        )
-                    )
-                ]
-            ),
+            ScriptedModel(responses=supervisor_responses(objective, "Gmail metadata")),
             ScriptedModel(
                 responses=[
                     AIMessage(

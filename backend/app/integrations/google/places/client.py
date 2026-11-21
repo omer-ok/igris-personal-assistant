@@ -224,15 +224,26 @@ class PlacesApiClient:
         if not isinstance(raw_places, list) or len(raw_places) > limit:
             raise PlacesApiError("PLACES_MALFORMED_RESPONSE")
         places = tuple(_parse_place(item) for item in raw_places)
-        response = PlaceSearchResponse(
-            query=query,
-            search_mode=mode,
-            places=places,
-            result_count=len(places),
-        )
-        if len(response.model_dump_json().encode("utf-8")) > _MAX_RESPONSE_SERIALIZED_BYTES:
-            raise PlacesApiError("PLACES_RESPONSE_TOO_LARGE")
-        return response
+        # Preserve real results that fit within the tool/receipt budget. Google
+        # photo attribution can make an otherwise modest result page exceed it.
+        # Report the omitted tail explicitly instead of failing the whole search.
+        for count in range(len(places), -1, -1):
+            if places and count == 0:
+                break
+            truncated = count < len(places)
+            response = PlaceSearchResponse(
+                query=query,
+                search_mode=mode,
+                places=places[:count],
+                result_count=count,
+                truncated=truncated,
+                warnings=("Additional places were omitted to fit the response limit.",)
+                if truncated
+                else (),
+            )
+            if len(response.model_dump_json().encode("utf-8")) <= _MAX_RESPONSE_SERIALIZED_BYTES:
+                return response
+        raise PlacesApiError("PLACES_RESPONSE_TOO_LARGE")
 
     async def _request_json(
         self,

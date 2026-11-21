@@ -1,5 +1,7 @@
 """Deterministic tests for the HTTP-to-existing-workflow composition root."""
 
+import hashlib
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -13,6 +15,7 @@ from app.agent_runtime import (
     _document_operations,
     _gmail_operations,
     _input_is_within_user_scope,
+    _nearby_types,
     _places_operations,
     _project_run,
     _render_observation,
@@ -24,12 +27,11 @@ from app.agent_runtime import (
 from app.config import Settings
 from app.contracts import (
     Contract,
-    EvaluationOutcome,
     EvidenceReference,
     TaskStatus,
+    ToolExecutionMetadata,
     ToolExecutionStatus,
 )
-from app.evaluator.core import EvidenceAssessment, EvidenceProvenance
 from app.integrations.google.calendar.schemas import CalendarListEventsOutput
 from app.integrations.google.documents.schemas import GetDocumentContentOutput
 from app.integrations.google.gmail.schemas import (
@@ -42,7 +44,12 @@ from app.personal.calendar import CalendarOperation
 from app.personal.documents import DocumentOperation
 from app.personal.gmail import GmailOperation
 from app.personal.places import PlacesOperation
-from app.personal.registry import PersonalToolOutput, PersonalToolSpec
+from app.personal.registry import (
+    PersonalToolOutput,
+    PersonalToolSpec,
+    ToolAuthorizationReceipt,
+    ToolReceipt,
+)
 from app.runtime import (
     PermissionCategory,
     PermissionGrant,
@@ -64,6 +71,22 @@ READ = PermissionGrant(permission="fixture.read", category=PermissionCategory.RE
 
 async def fixture_handler(_: Query) -> QueryOutput:
     return QueryOutput(value="unused")
+
+
+@pytest.mark.parametrize(
+    ("prompt", "place_type"),
+    [
+        ("Find coffee shops near me", "cafe"),
+        ("Restaurants nearby", "restaurant"),
+        ("Find pharmacies around me", "pharmacy"),
+        ("Hotels near my location", "hotel"),
+        ("Mosques near me", "mosque"),
+        ("Find supermarkets nearby", "supermarket"),
+    ],
+)
+def test_nearby_categories_follow_the_user_request(prompt, place_type):
+    assert select_capabilities(prompt).places
+    assert _nearby_types(prompt) == (place_type,)
 
 
 def fixture_spec() -> PersonalToolSpec:
@@ -325,7 +348,7 @@ def test_gmail_inbox_uses_list_without_model_invented_search_terms():
     assert _gmail_operations("check my email") == (GmailOperation.LIST_MESSAGES,)
 
 
-def test_only_accepted_receipts_with_matching_verified_evidence_are_displayed():
+def test_only_authorized_receipts_with_matching_evidence_are_displayed():
     evidence = EvidenceReference(source_type="gmail_page", source_id="page", description="Page")
     output = GmailListMessagesOutput(
         page=GmailMessagePage(
@@ -333,32 +356,45 @@ def test_only_accepted_receipts_with_matching_verified_evidence_are_displayed():
         ),
         evidence=(evidence,),
     )
-    receipt = SimpleNamespace(
-        metadata=SimpleNamespace(
+    input_json = '{"query":"fixture"}'
+    now = datetime(2026, 11, 20, tzinfo=UTC)
+    authorization = ToolAuthorizationReceipt(
+        task_id="child",
+        conversation_id="conv",
+        tool_name="gmail_list_messages",
+        required_permission=READ,
+        input_sha256=hashlib.sha256(input_json.encode()).hexdigest(),
+        authorized=True,
+    )
+    receipt = ToolReceipt(
+        task_id="child",
+        conversation_id="conv",
+        required_permission=READ,
+        metadata=ToolExecutionMetadata(
             tool_name="gmail_list_messages",
             status=ToolExecutionStatus.SUCCEEDED,
             execution_id="exec1",
+            started_at=now,
+            finished_at=now,
         ),
+        input_json=input_json,
         output_json=output.model_dump_json(),
         evidence=(evidence,),
-    )
-    assessment = EvidenceAssessment(
-        reference=evidence, execution_id="exec1", provenance=EvidenceProvenance.VERIFIED
-    )
-    details = SimpleNamespace(private_receipts=(receipt,), evidence=(assessment,))
-    attempt = SimpleNamespace(
-        evaluation=SimpleNamespace(outcome=EvaluationOutcome.ACCEPTED), evaluation_details=details
+        proposed_actions=(),
+        authorization=authorization,
     )
     run = SimpleNamespace(
-        response=SimpleNamespace(status=TaskStatus.COMPLETED), attempts=(attempt,)
+        response=SimpleNamespace(status=TaskStatus.COMPLETED, conversation_id="conv"),
+        authorized_receipts=(receipt,),
     )
     assert "message123" in _verified_observations_from_run(run)
-    details.evidence = (assessment.model_copy(update={"execution_id": "forged"}),)
+    run.authorized_receipts = (replace(receipt, input_json='{"query":"forged"}'),)
     assert _verified_observations_from_run(run) is None
-    details.evidence = (assessment,)
-    attempt.evaluation.outcome = EvaluationOutcome.REJECTED
+    run.authorized_receipts = (
+        replace(receipt, evidence=(evidence.model_copy(update={"source_id": "forged"}),)),
+    )
     assert _verified_observations_from_run(run) is None
-    attempt.evaluation.outcome = EvaluationOutcome.ACCEPTED
+    run.authorized_receipts = (receipt,)
     run.response.status = TaskStatus.FAILED
     assert _verified_observations_from_run(run) is None
 

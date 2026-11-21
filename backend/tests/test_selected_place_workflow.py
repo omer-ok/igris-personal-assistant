@@ -44,9 +44,72 @@ def planner(objective: str) -> ScriptedModel:
                     "objective": objective,
                     "steps": [{"description": objective, "expected_output": "Place observation"}],
                 }
-            )
+            ),
+            tool_call(
+                "call_personal_agent",
+                {
+                    "objective": objective,
+                    "instructions": objective,
+                    "expected_output": "Place observation",
+                },
+            ),
+            structured({"summary": "The authorized lookup was attempted."}),
         ]
     )
+
+
+@pytest.mark.asyncio
+async def test_places_model_query_is_normalized_to_user_scope_before_provider(monkeypatch):
+    objective = "Find coffee shops in Karachi"
+    models = iter(
+        [
+            planner(objective),
+            ScriptedModel(
+                responses=[
+                    tool_call(
+                        "search_places",
+                        {"query": "invented unrelated location", "included_type": "bar"},
+                    ),
+                    structured({"summary": "Search complete."}),
+                ]
+            ),
+        ]
+    )
+    monkeypatch.setattr("app.agent_runtime.create_openai_model", lambda _: next(models))
+    requests = []
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "places": [
+                    {
+                        "id": PLACE_ID,
+                        "displayName": {"text": "Fixture"},
+                        "location": {"latitude": 24.86, "longitude": 67.0},
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as http:
+        client = PlacesApiClient(
+            api_key=SecretStr("fixture-key-not-a-real-secret"), http_client=http
+        )
+        service = ChatExecutionService(
+            settings=Settings(),
+            oauth_service=None,
+            places_service=PlacesService(client=client),
+            clock=lambda: NOW,
+            supervisor_settings_factory=lambda: None,
+            specialist_settings_factory=lambda: None,
+        )
+        result = await service.execute(objective=objective, browser_session_id=None)
+        assert result.status == TaskStatus.COMPLETED
+        assert result.places and result.place_selection_token
+        assert requests[0]["textQuery"] == objective
+        assert "includedType" not in requests[0]
 
 
 @pytest.mark.asyncio

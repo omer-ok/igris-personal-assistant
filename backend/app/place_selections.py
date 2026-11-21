@@ -44,7 +44,9 @@ class PlaceSelections:
                 for place_id, coordinate in (coordinates or {}).items()
                 if place_id in places
             }
-            labels = {place_id: name for place_id, name in (names or {}).items() if place_id in places}
+            labels = {
+                place_id: name for place_id, name in (names or {}).items() if place_id in places
+            }
             self._entries[token] = (conversation_id, places, observed, labels, now + 300)
         return token
 
@@ -55,9 +57,7 @@ class PlaceSelections:
             entry = self._entries.get(token)
             return entry is not None and entry[0] == conversation_id and place_id in entry[1]
 
-    def coordinate(
-        self, token: str, conversation_id: str, place_id: str
-    ) -> PlaceCoordinate | None:
+    def coordinate(self, token: str, conversation_id: str, place_id: str) -> PlaceCoordinate | None:
         """Resolve only an observed, unexpired coordinate from the same conversation."""
         now = self._clock()
         with self._lock:
@@ -70,9 +70,7 @@ class PlaceSelections:
                 return None
             return PlaceCoordinate(latitude=coordinate[0], longitude=coordinate[1])
 
-    def matches_anchor(
-        self, token: str, conversation_id: str, place_id: str, anchor: str
-    ) -> bool:
+    def matches_anchor(self, token: str, conversation_id: str, place_id: str, anchor: str) -> bool:
         """Avoid applying a selected place to a different explicitly named anchor."""
         anchor_words = re.findall(r"[a-z0-9]+", anchor.casefold())
         if anchor_words in (["this", "place"], ["that", "place"], ["the", "selected", "place"]):

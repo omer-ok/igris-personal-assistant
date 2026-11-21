@@ -2,7 +2,7 @@
 
 This module is intentionally a composition root, not another orchestration
 framework.  It wires the existing Supervisor, Personal Agent, MCP adapters,
-frozen-scope workflow, and deterministic evaluator together for one HTTP
+frozen-scope workflow together for one HTTP
 request.  Credentials, raw tool inputs, raw tool outputs, receipts, and model
 reasoning remain private to this module and its existing boundaries.
 """
@@ -20,19 +20,16 @@ from uuid import uuid4
 
 from pydantic import Field
 
+from app.activity import activity_task
 from app.config import Settings
 from app.contracts import (
     AgentTaskRequest,
     Contract,
-    EvaluationOutcome,
-    EvidenceReference,
     FailureInfo,
     TaskStatus,
     ToolExecutionStatus,
 )
 from app.email_workspace import EmailSelections, EmailWorkspaceResult, verified_email_from_run
-from app.evaluator import ApprovedScope, Evaluator
-from app.evaluator.core import EvaluationInput, EvidenceProvenance
 from app.integrations.google.auth.oauth import GoogleOAuthService
 from app.integrations.google.calendar.client import CalendarApiClient
 from app.integrations.google.calendar.mcp_client import CalendarMCPClient
@@ -73,6 +70,7 @@ from app.integrations.google.places.schemas import (
     PlaceCoordinate,
     PlaceMapResponse,
     PlaceNearbySearchInput,
+    PlaceTextSearchInput,
     SearchPlacesOutput,
     map_response,
 )
@@ -86,9 +84,9 @@ from app.personal.registry import (
     PersonalToolRegistry,
     PersonalToolSpec,
     ToolObservation,
-    ToolReceipt,
 )
 from app.place_selections import PlaceSelections
+from app.receipt_projection import authorized_observations
 from app.runtime import (
     RuntimeContext,
     TrustedAccessContext,
@@ -102,7 +100,8 @@ from app.supervisor import (
     get_specialist_model_settings,
     get_supervisor_model_settings,
 )
-from app.supervisor.workflow import EvaluatedWorkflow
+from app.supervisor.authorized_workflow import AuthorizedWorkflow
+from app.supervisor.scope import ApprovedScope
 
 _WORDS = re.compile(r"[a-z0-9]{2,}")
 _IDENTIFIER_FIELDS = frozenset(
@@ -283,6 +282,10 @@ _PLACE_TYPE_TERMS = {
     "coffee": "cafe",
     "pharmacy": "pharmacy",
     "pharmacies": "pharmacy",
+    "hotel": "hotel",
+    "hotels": "hotel",
+    "supermarket": "supermarket",
+    "supermarkets": "supermarket",
     "restaurant": "restaurant",
     "restaurants": "restaurant",
     "mosque": "mosque",
@@ -416,6 +419,12 @@ def select_capabilities(objective: str) -> CapabilitySelection:
                 "mosque",
                 "mosques",
                 "masjid",
+                "pharmacy",
+                "pharmacies",
+                "hotel",
+                "hotels",
+                "supermarket",
+                "supermarkets",
                 "place",
                 "places",
                 "restaurant",
@@ -617,6 +626,7 @@ class ChatExecutionService:
         email_selection_token: str | None = None,
     ) -> ChatExecution:
         task_id = uuid4().hex
+        activity_task.set(task_id)
         conversation_id = conversation_id or uuid4().hex
         try:
             safe_history = tuple(ChatHistoryTurn.model_validate(item) for item in history)
@@ -729,7 +739,9 @@ class ChatExecutionService:
         nearby_request: PlaceNearbySearchInput | None = None
         effective_objective = objective
         if selected_email_id:
-            effective_objective = f"{objective.strip()} (selected Gmail message ID: {selected_email_id})"
+            effective_objective = (
+                f"{objective.strip()} (selected Gmail message ID: {selected_email_id})"
+            )
         if selected_place_id and selection.places:
             effective_objective = f"{objective.strip()} (selected place ID: {selected_place_id})"
         if selection.places and effective_location is not None:
@@ -875,54 +887,7 @@ class ChatExecutionService:
                             )
                         )
 
-                    async def verify_evidence(
-                        receipt: ToolReceipt, evidence: EvidenceReference
-                    ) -> bool:
-                        if receipt.metadata.status != ToolExecutionStatus.SUCCEEDED:
-                            return False
-                        if evidence not in receipt.evidence or receipt.output_json is None:
-                            return False
-                        try:
-                            payload = json.loads(receipt.output_json)
-                            observed = tuple(
-                                EvidenceReference.model_validate(item)
-                                for item in payload.get("evidence", [])
-                            )
-                        except (TypeError, ValueError):
-                            return False
-                        return evidence in observed
-
-                    async def verify_completion(data: EvaluationInput) -> bool:
-                        return (
-                            data.report.status == TaskStatus.COMPLETED
-                            and bool(data.receipts)
-                            and all(
-                                receipt.metadata.status == ToolExecutionStatus.SUCCEEDED
-                                and bool(receipt.evidence)
-                                for receipt in data.receipts
-                            )
-                        )
-
-                    async def verify_receipt_scope(
-                        data: EvaluationInput, receipt: ToolReceipt
-                    ) -> bool:
-                        spec = tool_index.get(receipt.metadata.tool_name)
-                        if spec is None or receipt.required_permission != spec.permission:
-                            return False
-                        try:
-                            raw = json.loads(receipt.input_json or "null")
-                            value = spec.input_schema.model_validate(raw)
-                        except (TypeError, ValueError):
-                            return False
-                        return await authorize_input(data.scope, spec, value)
-
-                    evaluator = Evaluator(
-                        evidence_verifier=verify_evidence,
-                        completion_verifier=verify_completion,
-                        tool_scope_verifier=verify_receipt_scope,
-                    )
-                    workflow = EvaluatedWorkflow(
-                        evaluator,
+                    workflow = AuthorizedWorkflow(
                         approve_plan=approve_plan,
                         authorize_tool_input=authorize_input,
                     )
@@ -935,10 +900,37 @@ class ChatExecutionService:
                     run = await Supervisor(
                         supervisor_model,
                         personal_agent=personal,
-                        evaluated_workflow=workflow,
+                        authorized_workflow=workflow,
                         clock=self._clock,
                     ).run(request, parent_context)
                 projected = _project_run(run)
+                if projected.status == TaskStatus.COMPLETED and projected.email is not None:
+                    if selected_email_id:
+                        partial = any(
+                            message.body_truncated for message in projected.email.messages
+                        )
+                        projected = projected.model_copy(
+                            update={
+                                "message": (
+                                    "I opened the selected email in your Email workspace. "
+                                    + (
+                                        "Only part of its content was retrieved."
+                                        if partial
+                                        else "Its available content is ready to read."
+                                    )
+                                )
+                            }
+                        )
+                    else:
+                        count = len(projected.email.messages)
+                        projected = projected.model_copy(
+                            update={
+                                "message": (
+                                    f"I found {count} {'email' if count == 1 else 'emails'}. "
+                                    f"You can view {'it' if count == 1 else 'them'} in your Email workspace."
+                                )
+                            }
+                        )
                 if (
                     projected.status == TaskStatus.COMPLETED
                     and projected.email is not None
@@ -948,6 +940,14 @@ class ChatExecutionService:
                         browser_session_id,
                         conversation_id,
                         tuple(message.message_id for message in projected.email.messages),
+                        {
+                            message.message_id: tuple(
+                                attachment.attachment_id
+                                for attachment in (message.attachments or ())
+                                if attachment.attachment_id is not None
+                            )
+                            for message in projected.email.messages
+                        },
                     )
                     projected = projected.model_copy(update={"email_selection_token": token})
                 if projected.status == TaskStatus.COMPLETED and projected.places is not None:
@@ -1022,15 +1022,15 @@ class ChatExecutionService:
             client = GmailApiClient()
             closers.append(client.aclose)
             gmail_specs = gmail_tool_specs(
-                    GmailMCPClient(
-                        GmailService(
-                            oauth=self._oauth, browser_session_id=browser_session_id, client=client
-                        )
-                    ),
-                    operations=(GmailOperation.GET_MESSAGE,)
-                    if selected_email_id
-                    else _gmail_operations(objective),
-                )
+                GmailMCPClient(
+                    GmailService(
+                        oauth=self._oauth, browser_session_id=browser_session_id, client=client
+                    )
+                ),
+                operations=(GmailOperation.GET_MESSAGE,)
+                if selected_email_id
+                else _gmail_operations(objective),
+            )
             if selected_email_id:
                 gmail_specs = tuple(
                     replace(
@@ -1071,16 +1071,30 @@ class ChatExecutionService:
             )
         if selection.places:
             assert self._places is not None
-            specs.extend(
-                places_tool_specs(
-                    PlacesMCPClient(self._places),
-                    operations=_places_operations(
-                        objective, use_nearby_search=nearby_request is not None
-                    ),
-                    runtime_context=context,
-                    nearby_request=nearby_request,
-                )
+            place_specs = places_tool_specs(
+                PlacesMCPClient(self._places),
+                operations=_places_operations(
+                    objective, use_nearby_search=nearby_request is not None
+                ),
+                runtime_context=context,
+                nearby_request=nearby_request,
             )
+            # The user's actual words establish the text-search scope. Models
+            # can paraphrase a query into terms which the frozen scope correctly
+            # rejects, or add an unauthorized filter. Normalize the complete
+            # typed input to this server-owned request before authorization.
+            try:
+                trusted_search = PlaceTextSearchInput(query=objective)
+            except ValueError:
+                trusted_search = None
+            if trusted_search is not None:
+                place_specs = tuple(
+                    replace(spec, input_normalizer=lambda _: trusted_search.model_copy(deep=True))
+                    if spec.name == "search_places"
+                    else spec
+                    for spec in place_specs
+                )
+            specs.extend(place_specs)
         return tuple(specs), tuple(closers)
 
 
@@ -1353,42 +1367,22 @@ def _render_observation(output: Contract) -> str | None:
 
 
 def _verified_observations_from_run(run: Any) -> str | None:
-    """Project typed, receipt-backed observations only after final acceptance."""
+    """Project typed, authorized private tool observations."""
 
-    if run.response.status != TaskStatus.COMPLETED:
-        return None
     rendered: list[str] = []
-    for attempt in getattr(run, "attempts", ()):
-        details = attempt.evaluation_details
-        if details is None or attempt.evaluation.outcome != EvaluationOutcome.ACCEPTED:
+    for receipt in authorized_observations(run):
+        schema = _DISPLAY_SCHEMAS.get(receipt.metadata.tool_name)
+        if schema is None or receipt.output_json is None:
             continue
-        verified = {
-            (assessment.execution_id, assessment.reference.model_dump_json())
-            for assessment in details.evidence
-            if assessment.provenance == EvidenceProvenance.VERIFIED
-        }
-        for receipt in details.private_receipts:
-            schema = _DISPLAY_SCHEMAS.get(receipt.metadata.tool_name)
-            if (
-                schema is None
-                or receipt.metadata.status != ToolExecutionStatus.SUCCEEDED
-                or receipt.output_json is None
-                or not receipt.evidence
-                or not all(
-                    (receipt.metadata.execution_id, evidence.model_dump_json()) in verified
-                    for evidence in receipt.evidence
-                )
-            ):
+        try:
+            output = schema.model_validate_json(receipt.output_json)
+            if tuple(output.evidence) != receipt.evidence:
                 continue
-            try:
-                output = schema.model_validate_json(receipt.output_json)
-                if tuple(output.evidence) != receipt.evidence:
-                    continue
-                text = _render_observation(output)
-            except (TypeError, ValueError, AttributeError):
-                continue
-            if text:
-                rendered.append(text)
+            text = _render_observation(output)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if text:
+            rendered.append(text)
     if not rendered:
         return None
     text = "\n\n".join(rendered)
@@ -1396,57 +1390,28 @@ def _verified_observations_from_run(run: Any) -> str | None:
 
 
 def _verified_places_from_run(run: Any) -> PlaceMapResponse | None:
-    """Return a UI map only from an accepted, independently verified receipt.
+    """Return a UI map only from a scope-authorized in-process receipt.
 
     The model's report is intentionally not consulted for provider observations.
     Raw receipts remain private: this creates a fresh bounded map projection.
     """
 
-    if run.response.status != TaskStatus.COMPLETED:
-        return None
-    for attempt in reversed(tuple(getattr(run, "attempts", ()))):
-        details = getattr(attempt, "evaluation_details", None)
-        evaluation = getattr(attempt, "evaluation", None)
-        if (
-            details is None
-            or evaluation is None
-            or getattr(evaluation, "outcome", None) != EvaluationOutcome.ACCEPTED
-        ):
+    for receipt in authorized_observations(run):
+        if receipt.output_json is None:
             continue
-        verified = {
-            (
-                assessment.execution_id,
-                assessment.reference.model_dump_json(),
-            )
-            for assessment in details.evidence
-            if assessment.provenance == EvidenceProvenance.VERIFIED
-        }
-        if not verified:
+        try:
+            payload = json.loads(receipt.output_json)
+            if receipt.metadata.tool_name == "search_places":
+                output = SearchPlacesOutput.model_validate(payload)
+            elif receipt.metadata.tool_name == "nearby_places":
+                output = NearbyPlacesOutput.model_validate(payload)
+            else:
+                continue
+            if output.evidence != receipt.evidence:
+                continue
+        except (TypeError, ValueError):
             continue
-        for receipt in details.private_receipts:
-            if (
-                receipt.metadata.status != ToolExecutionStatus.SUCCEEDED
-                or receipt.output_json is None
-                or not receipt.evidence
-                or not all(
-                    (receipt.metadata.execution_id, item.model_dump_json()) in verified
-                    for item in receipt.evidence
-                )
-            ):
-                continue
-            try:
-                payload = json.loads(receipt.output_json)
-                if receipt.metadata.tool_name == "search_places":
-                    output = SearchPlacesOutput.model_validate(payload)
-                elif receipt.metadata.tool_name == "nearby_places":
-                    output = NearbyPlacesOutput.model_validate(payload)
-                else:
-                    continue
-                if output.evidence != receipt.evidence:
-                    continue
-            except (TypeError, ValueError):
-                continue
-            return map_response(output.response)
+        return map_response(output.response)
     return None
 
 
@@ -1502,16 +1467,9 @@ def _project_run(run) -> ChatExecution:
                 for event in run.planning_events
             ],
         }
-    verified_references: list[EvidenceReference] = []
-    for attempt in run.attempts:
-        details = attempt.evaluation_details
-        if details is None:
-            continue
-        verified_references.extend(
-            assessment.reference
-            for assessment in details.evidence
-            if assessment.provenance == EvidenceProvenance.VERIFIED
-        )
+    verified_references = [
+        reference for receipt in authorized_observations(run) for reference in receipt.evidence
+    ]
     seen_evidence: set[tuple[str, str, str]] = set()
     evidence = tuple(
         ChatEvidence(
@@ -1529,7 +1487,7 @@ def _project_run(run) -> ChatExecution:
     )
     error = run.report.errors[0] if run.report.errors else None
     message = run.response.summary
-    if run.response.status == TaskStatus.COMPLETED and run.attempts:
+    if run.response.status == TaskStatus.COMPLETED and run.authorized_receipts:
         message = _verified_observations_from_run(run) or (
             "The read-only request completed. No displayable observation was returned."
         )

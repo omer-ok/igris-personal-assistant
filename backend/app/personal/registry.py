@@ -18,6 +18,7 @@ from uuid import uuid4
 from langchain_core.tools import StructuredTool
 from pydantic import AliasChoices, AliasPath, ValidationError, model_validator
 
+from app.activity import emit_tool_event
 from app.contracts import (
     Contract,
     EvidenceReference,
@@ -371,6 +372,7 @@ class BoundPersonalTools:
                 authorization=authorization,
             )
         )
+        emit_tool_event(spec.name, status.value, finished)
 
     def _make_tool(self, spec: PersonalToolSpec) -> StructuredTool:
         def invalid_input(_: ValidationError) -> str:
@@ -453,6 +455,7 @@ class BoundPersonalTools:
                             )
                         # Keep a separate snapshot for completion checks, even if
                         # a handler mutates nested containers in its own input.
+                        emit_tool_event(spec.name, "started", self._now())
                         raw_output = await spec.handler(input_value.model_copy(deep=True))
                 # A coroutine can suppress cancellation. Its late result must
                 # never be represented as a successful tool execution.

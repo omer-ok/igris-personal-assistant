@@ -43,6 +43,10 @@ class GmailMessageInput(Contract):
     message_id: _Identifier
 
 
+class GmailAttachmentInput(GmailMessageInput):
+    attachment_id: _Identifier
+
+
 class GmailThreadInput(Contract):
     thread_id: _Identifier
 
@@ -105,6 +109,7 @@ class GmailMessageMetadata(Contract):
 
 class GmailMessage(GmailMessageMetadata):
     body_text: GmailUntrustedText | None = None
+    body_html: GmailUntrustedText | None = None
     body_truncated: StrictBool = False
     attachments: Annotated[tuple[GmailAttachmentMetadata, ...], Field(max_length=10)] = ()
     attachments_truncated: StrictBool = False

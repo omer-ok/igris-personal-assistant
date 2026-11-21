@@ -19,6 +19,39 @@
 
 ---
 
+## Current architecture override — Phase 1.12 remediation
+
+The current user-approved architecture supersedes any evaluator-gated execution,
+evaluation-driven revision, or evaluator-verified-result requirement elsewhere
+in this historical blueprint. Actionable requests follow User → Supervisor →
+`call_personal_agent` → authorized specialist tools → Personal Agent report →
+Supervisor → User. The Personal Agent returns structured status, errors,
+evidence references and private tool receipts. An evaluator is not a mandatory
+execution gate. Ordinary conversation remains outside the task workflow.
+
+Trusted server policy still validates plans, exact typed tool arguments, OAuth
+grants, permissions, resource scope and ownership before handlers run. It keeps
+shared resource budgets, private receipts, evidence provenance and approval
+boundaries; neither a model nor a provider response may grant permissions.
+Receipts describe tool observations, not independent proof that provider data
+is factually correct. Cancellation cannot reverse an already executed action.
+
+An explicit nearby request triggers the native browser location permission
+flow. Task-scoped coordinates travel in the authenticated request body, not a
+URL; do not persist or log them. If permission is denied or location unavailable,
+offer retry and manual city, neighborhood or address entry without inventing a
+device location. The map marks current location separately from businesses.
+Selected-place follow-ups use a short-lived server-issued capability and a new
+authorized task; model-proposed place identifiers or coordinates are not trust
+sources. Progress must reflect actual client or server events and exclude private
+reasoning. Live browser and integration acceptance must be reported separately
+from mocked tests.
+
+The remaining sections preserve the historical blueprint and phase record;
+where they conflict with this override, this current architecture takes priority.
+
+---
+
 # 1. Project Vision
 
 Build Igris, an intelligent, autonomous personal AI assistant capable of managing personal, professional, technical and financial activities.
@@ -61,8 +94,8 @@ Igris should eventually support:
 4. Delegate tasks to appropriate specialists.
 5. Execute tools only with appropriate permissions.
 6. Collect verifiable evidence.
-7. Evaluate specialist results independently.
-8. Request revisions when necessary.
+7. Validate specialist reports and private receipt provenance.
+8. Handle failures and follow-up requests truthfully.
 9. Obtain human approval for consequential actions.
 10. Present clear, natural and truthful responses.
 
@@ -105,8 +138,8 @@ The acceptance audit identified the following gaps; Phase 1.11 remediation is in
 - Accepted Gmail, Calendar and Documents observations can be projected from checked receipts. Inbox listing currently returns IDs, not sender and subject metadata; thread output consists of excerpts rather than a generated summary.
 - The Documents authorization detector recognizes the service's missing-grant code; live reconnection remains untested.
 - Place markers and cards are synchronized in the UI, and empty results have a message. Live Maps verification remains outstanding.
-- The UI no longer automatically fetches details, hours or photos through direct Places endpoints. Follow-up hours and details use the evaluated workflow; photo display through that workflow remains outstanding.
-- The evaluator checks receipts, scope and evidence provenance; it does not independently corroborate Google data or guarantee semantic correctness.
+- The UI no longer automatically fetches details, hours or photos through direct Places endpoints. Follow-up hours and details use the authorized workflow; photo display through that workflow remains outstanding.
+- Private receipts identify authorized tool observations; they do not independently corroborate Google data or guarantee semantic correctness.
 - Prior conversation is bounded and truncated to the API limit; OAuth navigation retains the pending prompt but not the whole conversation.
 
 Do not mark Milestone 1 accepted until its actual acceptance criteria pass.
@@ -824,6 +857,29 @@ Only the public Maps configuration may be exposed.
 
 Keep server-only code and credentials on the server. Prefer Server Components by default and restrict Client Components to interactive UI requirements.
 
+## 11.7 Contextual workspaces
+
+The dashboard provides a conversation panel and contextual workspaces for
+Email, Calendar, Documents, Places, recent activity, and settings. Only an
+accepted, structured Gmail or Places result may automatically open its
+workspace. Switching views preserves the in-memory conversation and selected
+result; mobile layouts show one workspace at a time with an explicit route
+back to the conversation.
+
+The Email workspace accepts a bounded, validated frontend projection derived
+only from an accepted evaluator run and private verified receipts. Null means
+the provider did not return a field; it must never be rendered as fabricated
+content. Email selections require a short-lived server-owned capability bound
+to the browser OAuth session, conversation, and observed message identifiers.
+
+The Places workspace uses the accepted map projection as the sole source of
+cards and map markers. Card and Advanced Marker selection remain synchronized.
+For a nearby follow-up around a selected place, the server obtains coordinates
+only from the short-lived selected-place capability; client or model supplied
+coordinates cannot replace them. A UI anchor marker may render only that
+already verified selected place. A named landmark without a selected verified
+result is a text-search input, never trusted coordinate evidence.
+
 Reference:
 https://nextjs.org/docs/app/getting-started/server-and-client-components
 
@@ -1159,6 +1215,35 @@ If a requirement cannot be completed within the current milestone, document the 
 ---
 
 # Final Engineering Principle
+
+## Remediation status — 21 November 2026
+
+The Places workspace now mounts its Google map before search results exist,
+with a Karachi fallback center that does not request location permission. The
+Maps core library supplies `LatLngBounds`; Google authentication failures
+produce an actionable message. An earlier browser run observed
+`ApiNotActivatedMapError`; after the asynchronous loader was corrected, a fresh
+browser session loaded Google basemap tiles, controls and attribution at
+desktop, tablet and mobile widths. A live agent-driven search failed and
+marker interaction remains unverified; do not claim full Places acceptance.
+The live search first failed closed on model-generated query terms, then
+exceeded the bounded result size. The server now normalizes a text search to
+the user's request before scope authorization and returns a truncated set of
+real results when needed. A subsequent live model-driven run still ended in
+evaluator rejection after repeated tool calls. The current remediation removes
+the evaluator gate; live end-to-end acceptance must be verified again.
+
+Frontend health checks retry failed checks with capped exponential backoff and
+recheck when the window regains focus or browser connectivity. Gmail list
+responses are condensed in the conversation while the accepted structured
+result remains in the Email workspace. Sanitized HTML renders in a sandboxed,
+network-blocked iframe; message content is bounded and truncation is signalled.
+Live OAuth/Gmail acceptance, evaluated attachment download, and selected-email
+summaries remain outstanding. A POST event stream now carries fixed, non-sensitive
+observed workflow and tool events; terminal status is emitted after the final
+response is known. Browser-to-proxy cancellation and live integration activity
+still require end-to-end acceptance. Calendar and Documents workspace projections
+remain outstanding. Do not treat these outstanding items as completed.
 
 **Igris must feel like a natural personal assistant while operating on a secure, verifiable agent architecture.**
 

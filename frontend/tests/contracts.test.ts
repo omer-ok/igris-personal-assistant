@@ -57,6 +57,18 @@ test("rejects an invalid or misleading chat response", () => {
     ...complete,
     authorization_actions: [{ integration: "gmail", label: "Connect Gmail", url: "https://evil.example" }],
   }), false);
+  const email = {
+    messages: [{
+      message_id: "message_1", thread_id: "thread_1", sender: "A sender", subject: "A subject",
+      recipients: null, date: null, snippet: null, body_text: null, body_truncated: false,
+      labels: null, attachments: null,
+    }],
+    has_more: false,
+  };
+  assert.equal(isChatResponse({ ...complete, email, email_selection_token: "x".repeat(43) }), true);
+  assert.equal(isChatResponse({ ...complete, email, email_selection_token: "x".repeat(43), raw_email: "private" }), false);
+  assert.equal(isChatRequest({ message: "Read this email", selected_email_id: "message_1", email_selection_token: "x".repeat(43) }), true);
+  assert.equal(isChatRequest({ message: "Read this email", selected_email_id: "message_1" }), false);
 });
 
 test("accepts only a safe structured Supervisor progress projection", () => {

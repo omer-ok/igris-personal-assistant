@@ -8,14 +8,17 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Literal, Protocol
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.sse import EventSourceResponse, ServerSentEvent
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.activity import ActivityEvent, activity_sink
 from app.agent_runtime import (
     ChatAuthorizationAction,
     ChatEvidence,
@@ -384,6 +387,13 @@ def create_app(
     async def health() -> HealthResponse:
         return HealthResponse()
 
+    @app.get(
+        "/api/v1/ready", response_model=HealthResponse, dependencies=[Depends(require_local_token)]
+    )
+    async def ready() -> HealthResponse:
+        """Probe local proxy authentication without invoking an agent."""
+        return HealthResponse()
+
     @app.post(
         "/api/v1/chat", response_model=ChatResponse, dependencies=[Depends(require_local_token)]
     )
@@ -417,6 +427,84 @@ def create_app(
                     code="WORKFLOW_UNAVAILABLE",
                     message="The supervised task could not be completed.",
                 ),
+            )
+
+    @app.post(
+        "/api/v1/chat/stream",
+        response_class=EventSourceResponse,
+        dependencies=[Depends(require_local_token)],
+    )
+    async def chat_stream(request: Request, input_value: ChatRequest):
+        """Stream observed activity followed by one authoritative chat result.
+
+        Each POST is one run. Disconnecting cancels it; clients must explicitly
+        retry rather than automatically replay a request after interruption.
+        """
+        queue: asyncio.Queue[ActivityEvent] = asyncio.Queue(maxsize=128)
+
+        def publish(item: ActivityEvent) -> None:
+            try:
+                queue.put_nowait(item)
+            except asyncio.QueueFull:
+                # Intermediate observability must never block execution; the
+                # authoritative final result is carried separately.
+                pass
+
+        async def run() -> ChatResponse:
+            marker = activity_sink.set(publish)
+            try:
+                return await chat(request, input_value)
+            finally:
+                activity_sink.reset(marker)
+
+        task = asyncio.create_task(run())
+        waiter: asyncio.Task[ActivityEvent] | None = None
+        had_activity = False
+        try:
+            while not task.done():
+                waiter = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait((task, waiter), return_when=asyncio.FIRST_COMPLETED)
+                if waiter in done:
+                    item = waiter.result()
+                    had_activity = True
+                    yield ServerSentEvent(
+                        event="activity", data=item.model_dump(mode="json"), id=item.event_id
+                    )
+                else:
+                    waiter.cancel()
+                    await asyncio.gather(waiter, return_exceptions=True)
+                waiter = None
+            while not queue.empty():
+                item = queue.get_nowait()
+                had_activity = True
+                yield ServerSentEvent(
+                    event="activity", data=item.model_dump(mode="json"), id=item.event_id
+                )
+            result = await task
+            if had_activity:
+                final_status = {
+                    TaskStatus.COMPLETED: "completed",
+                    TaskStatus.NEEDS_APPROVAL: "needs_approval",
+                    TaskStatus.NEEDS_REVISION: "needs_revision",
+                }.get(result.status, "failed")
+                terminal = ActivityEvent(
+                    task_id=result.task_id,
+                    event_id=uuid4().hex,
+                    stage="workflow",
+                    status=final_status,
+                    timestamp=datetime.now(UTC),
+                )
+                yield ServerSentEvent(
+                    event="activity", data=terminal.model_dump(mode="json"), id=terminal.event_id
+                )
+            yield ServerSentEvent(event="result", data=result.model_dump(mode="json"))
+        finally:
+            if waiter is not None:
+                waiter.cancel()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(
+                *(item for item in (waiter, task) if item is not None), return_exceptions=True
             )
 
     def configured_places_service(request: Request) -> PlacesService:

@@ -96,12 +96,14 @@ function EmailReadingPane({ message, selectedIndex, count, onPrevious, onNext }:
         <button type="button" aria-label="Next message" disabled={selectedIndex < 0 || selectedIndex >= count - 1} onClick={onNext}>→</button></div>
     </div>
     <h3>{message.subject === null ? "Subject unavailable" : message.subject || "(No subject)"}</h3>
+    <a href={`https://mail.google.com/mail/u/0/#all/${encodeURIComponent(message.message_id)}`} target="_blank" rel="noreferrer noopener">Open original message in Gmail ↗</a>
     <dl className="email-metadata">
       <div><dt>From</dt><dd>{message.sender === null ? "Unavailable" : message.sender || "Empty"}</dd></div>
       <div><dt>To</dt><dd>{message.recipients === null ? "Unavailable" : message.recipients || "Empty"}</dd></div>
       <div><dt>Date</dt><dd>{message.date === null ? "Unavailable" : message.date || "Empty"}</dd></div>
     </dl>
-    <div className="email-body">{message.body_text === null ?
+    <div className="email-body">{message.body_html ?
+      <iframe title="Formatted email content" sandbox="" referrerPolicy="no-referrer" style={{ width: "100%", minHeight: 300, border: 0, background: "white" }} srcDoc={`<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'none'; form-action 'none'; base-uri 'none'"></head><body>${message.body_html}</body></html>`} /> : message.body_text === null ?
       <p className="email-unavailable">The message body was not retrieved. Ask Igris to read this email for more details.</p> :
       message.body_text ? <p>{message.body_text}</p> : <p>This message has no text body.</p>}
       {message.body_truncated && <p className="email-unavailable">Only part of this message was retrieved.</p>}</div>

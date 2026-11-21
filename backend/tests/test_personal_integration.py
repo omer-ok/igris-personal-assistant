@@ -24,6 +24,7 @@ from app.runtime import (
     build_runtime_context,
 )
 from app.supervisor import Supervisor
+from app.supervisor.authorized_workflow import AuthorizedWorkflow
 
 NOW = datetime(2026, 11, 16, 19, tzinfo=UTC)
 READ = PermissionGrant(permission="fixture.read", category=PermissionCategory.READ)
@@ -52,8 +53,12 @@ def call(name: str, args: dict[str, Any]) -> AIMessage:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("permitted", [True, False])
-async def test_actual_nested_graphs_enforce_permission_and_preserve_report(permitted: bool) -> None:
+@pytest.mark.parametrize(
+    ("permitted", "requested_key"), [(True, "alpha"), (False, "alpha"), (True, "other")]
+)
+async def test_actual_nested_graphs_enforce_permission_and_preserve_report(
+    permitted: bool, requested_key: str
+) -> None:
     calls: list[str] = []
 
     async def lookup(query: Query) -> LookupResult:
@@ -90,7 +95,7 @@ async def test_actual_nested_graphs_enforce_permission_and_preserve_report(permi
     )
     personal_model = FakeModel(
         responses=[
-            call("fixture_lookup", {"key": "alpha"}),
+            call("fixture_lookup", {"key": requested_key}),
             call("PersonalDraft", {"summary": "Lookup attempted."}),
         ]
     )
@@ -104,22 +109,21 @@ async def test_actual_nested_graphs_enforce_permission_and_preserve_report(permi
     supervisor_model = FakeModel(
         responses=[
             call(
-                "call_personal_agent",
-                {
-                    "objective": "lookup alpha",
-                    "instructions": "Use fixture",
-                    "expected_output": "fixture",
-                },
-            ),
-            call(
                 "TaskPlan",
                 {
                     "objective": "lookup alpha",
-                    "steps": [
-                        {"description": "Review specialist report", "expected_output": "Report"}
-                    ],
+                    "steps": [{"description": "lookup alpha", "expected_output": "fixture"}],
                 },
             ),
+            call(
+                "call_personal_agent",
+                {
+                    "objective": "lookup alpha",
+                    "instructions": "lookup alpha",
+                    "expected_output": "fixture",
+                },
+            ),
+            call("SupervisorInterpretation", {"summary": "Lookup attempted."}),
         ]
     )
     request = AgentTaskRequest(conversation_id="conv-1", objective="lookup alpha")
@@ -130,8 +134,20 @@ async def test_actual_nested_graphs_enforce_permission_and_preserve_report(permi
         trusted_access=TrustedAccessContext(permissions=(READ,) if permitted else ()),
     )
 
+    async def approve_plan(request, plan):
+        return request.objective == plan.objective == "lookup alpha"
+
+    async def authorize_input(scope, spec, query):
+        return spec.name == "fixture_lookup" and query == Query(key="alpha")
+
     result = await Supervisor(
-        supervisor_model, personal_agent=personal, response_mode="tool", clock=lambda: NOW
+        supervisor_model,
+        personal_agent=personal,
+        authorized_workflow=AuthorizedWorkflow(
+            approve_plan=approve_plan, authorize_tool_input=authorize_input
+        ),
+        response_mode="tool",
+        clock=lambda: NOW,
     ).run(request, context)
 
     assert len(result.personal_reports) == 1
@@ -140,15 +156,17 @@ async def test_actual_nested_graphs_enforce_permission_and_preserve_report(permi
     assert "fixture_lookup" not in supervisor_model.bound_names
     assert result.report.tool_metadata == report.tool_metadata
     assert result.report.evidence == report.evidence
-    if permitted:
+    if permitted and requested_key == "alpha":
         assert calls == ["alpha"]
         assert report.status == TaskStatus.COMPLETED
         assert report.evidence[0].source_id == "alpha"
         assert report.tool_metadata[0].status == ToolExecutionStatus.SUCCEEDED
-        assert result.response.status == TaskStatus.PENDING
+        assert result.response.status == TaskStatus.COMPLETED
     else:
         assert calls == []
         assert report.status == TaskStatus.FAILED
         assert report.tool_metadata[0].status == ToolExecutionStatus.DENIED
-        assert report.tool_metadata[0].failure.code == "PERMISSION_DENIED"
+        assert report.tool_metadata[0].failure.code == (
+            "SCOPE_DENIED" if permitted else "PERMISSION_DENIED"
+        )
         assert result.response.status == TaskStatus.FAILED

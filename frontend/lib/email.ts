@@ -1,5 +1,5 @@
 /** Bounded, read-only Gmail data projected from independently verified receipts. */
-export type EmailAttachment = { filename: string; mime_type: string; size_bytes: number | null };
+export type EmailAttachment = { attachment_id?: string | null; filename: string; mime_type: string; size_bytes: number | null };
 export type EmailMessage = {
   message_id: string;
   thread_id: string;
@@ -9,6 +9,7 @@ export type EmailMessage = {
   date: string | null;
   snippet: string | null;
   body_text: string | null;
+  body_html?: string | null;
   body_truncated: boolean;
   labels: string[] | null;
   attachments: EmailAttachment[] | null;
@@ -33,15 +34,17 @@ function identifier(value: unknown): value is string {
 }
 
 function isAttachment(value: unknown): value is EmailAttachment {
-  return record(value) && onlyKeys(value, ["filename", "mime_type", "size_bytes"]) &&
+  return record(value) && onlyKeys(value, ["attachment_id", "filename", "mime_type", "size_bytes"]) &&
+    (value.attachment_id === undefined || value.attachment_id === null || identifier(value.attachment_id)) &&
     typeof value.filename === "string" && value.filename.length <= 16_384 &&
     typeof value.mime_type === "string" && value.mime_type.length > 0 && value.mime_type.length <= 256 &&
     (value.size_bytes === null || (Number.isSafeInteger(value.size_bytes) && Number(value.size_bytes) >= 0 && Number(value.size_bytes) <= 100_000_000));
 }
 
 export function isEmailMessage(value: unknown): value is EmailMessage {
-  if (!record(value) || !onlyKeys(value, ["message_id", "thread_id", "sender", "subject", "recipients", "date", "snippet", "body_text", "body_truncated", "labels", "attachments"]) ||
+  if (!record(value) || !onlyKeys(value, ["message_id", "thread_id", "sender", "subject", "recipients", "date", "snippet", "body_text", "body_html", "body_truncated", "labels", "attachments"]) ||
       !identifier(value.message_id) || !identifier(value.thread_id) || typeof value.body_truncated !== "boolean") return false;
+  if (value.body_html !== undefined && !nullableText(value.body_html)) return false;
   if (![value.sender, value.subject, value.recipients, value.date, value.snippet, value.body_text].every(nullableText)) return false;
   if (value.labels !== null && (!Array.isArray(value.labels) || value.labels.length > 20 || !value.labels.every(identifier))) return false;
   return value.attachments === null || (Array.isArray(value.attachments) && value.attachments.length <= 10 && value.attachments.every(isAttachment));

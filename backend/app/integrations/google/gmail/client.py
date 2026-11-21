@@ -11,6 +11,8 @@ import json
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from email.message import Message
+from html import escape
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -20,6 +22,7 @@ from pydantic import Field
 
 from app.contracts import Contract
 from app.integrations.google.gmail.schemas import (
+    GmailAttachmentInput,
     GmailAttachmentMetadata,
     GmailAttachmentMetadataList,
     GmailHeader,
@@ -53,6 +56,7 @@ _MAX_LABEL_IDS = 20
 _MAX_ATTACHMENTS = 10
 _MAX_LABELS = 50
 _MAX_THREAD_SERIALIZED_BYTES = 48_000
+_MAX_ATTACHMENT_DOWNLOAD_BYTES = 256_000
 _MIME_TYPE_PATTERN = re.compile(r"[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+")
 
 Sleep = Callable[[float], Awaitable[None]]
@@ -128,8 +132,89 @@ class _HTMLTextExtractor(HTMLParser):
         return "".join(self._parts)
 
 
+class _SafeEmailHTML(HTMLParser):
+    """Allow a small formatting-only subset; discard all attributes and active content."""
+
+    _allowed = frozenset(
+        {
+            "p",
+            "br",
+            "div",
+            "span",
+            "b",
+            "strong",
+            "i",
+            "em",
+            "u",
+            "s",
+            "blockquote",
+            "ul",
+            "ol",
+            "li",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "pre",
+            "code",
+            "table",
+            "thead",
+            "tbody",
+            "tr",
+            "th",
+            "td",
+            "hr",
+        }
+    )
+    _suppressed = frozenset(
+        {
+            "script",
+            "style",
+            "noscript",
+            "iframe",
+            "object",
+            "embed",
+            "svg",
+            "math",
+            "template",
+            "form",
+        }
+    )
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.suppressed: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if self.suppressed:
+            if tag in self._suppressed:
+                self.suppressed.append(tag)
+        elif tag in self._suppressed:
+            self.suppressed.append(tag)
+        elif tag in self._allowed:
+            self.parts.append(f"<{tag}>")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if not self.suppressed and tag.lower() in {"br", "hr"}:
+            self.parts.append(f"<{tag.lower()}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if self.suppressed:
+            if tag == self.suppressed[-1]:
+                self.suppressed.pop()
+        elif tag in self._allowed and tag not in {"br", "hr"}:
+            self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        if not self.suppressed:
+            self.parts.append(escape(data))
+
+
 class GmailApiClient:
-    """Typed Gmail read client. It exposes no mutation or attachment download API."""
+    """Typed Gmail read client; attachment bytes stay server-side until authorized."""
 
     def __init__(
         self,
@@ -288,6 +373,32 @@ class GmailApiClient:
             attachments=message.attachments,
             attachments_truncated=message.attachments_truncated,
         )
+
+    async def get_attachment_bytes(self, access_token: str, request: GmailAttachmentInput) -> bytes:
+        """Fetch bounded attachment bytes for an independently authorized caller."""
+        payload = await self._get_json(
+            access_token,
+            f"/messages/{_quote_identifier(request.message_id)}/attachments/{_quote_identifier(request.attachment_id)}",
+            {},
+        )
+        data = payload.get("data")
+        size = payload.get("size")
+        if type(size) is not int or size < 0 or not isinstance(data, str):
+            raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
+        if (
+            size > _MAX_ATTACHMENT_DOWNLOAD_BYTES
+            or len(data) > ((_MAX_ATTACHMENT_DOWNLOAD_BYTES + 2) // 3) * 4
+        ):
+            raise GmailApiError("GMAIL_RESPONSE_TOO_LARGE")
+        try:
+            content = base64.b64decode(
+                (data + "=" * (-len(data) % 4)).encode("ascii"), altchars=b"-_", validate=True
+            )
+        except (UnicodeEncodeError, ValueError):
+            raise GmailApiError("GMAIL_MALFORMED_RESPONSE") from None
+        if len(content) != size:
+            raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
+        return content
 
     async def _list_messages(
         self,
@@ -517,10 +628,13 @@ def _parse_message(payload: object, *, include_body: bool) -> GmailMessage | Gma
     }
     if not include_body:
         return GmailMessageMetadata(**base)
-    body_text, body_truncated, attachments, attachments_truncated = _extract_mime(raw_part)
+    body_text, body_html, body_truncated, attachments, attachments_truncated = _extract_mime(
+        raw_part
+    )
     return GmailMessage(
         **base,
         body_text=body_text,
+        body_html=body_html,
         body_truncated=body_truncated,
         attachments=attachments,
         attachments_truncated=attachments_truncated,
@@ -553,9 +667,16 @@ def _parse_headers(raw_headers: object) -> tuple[GmailHeader, ...]:
 
 def _extract_mime(
     root: dict[str, Any],
-) -> tuple[GmailUntrustedText | None, bool, tuple[GmailAttachmentMetadata, ...], bool]:
+) -> tuple[
+    GmailUntrustedText | None,
+    GmailUntrustedText | None,
+    bool,
+    tuple[GmailAttachmentMetadata, ...],
+    bool,
+]:
     plain_bodies: list[GmailUntrustedText] = []
     html_bodies: list[GmailUntrustedText] = []
+    formatted_html: list[GmailUntrustedText] = []
     attachments: list[GmailAttachmentMetadata] = []
     stack: list[tuple[dict[str, Any], int]] = [(root, 0)]
     seen_parts = 0
@@ -601,12 +722,15 @@ def _extract_mime(
             continue
         data = body.get("data")
         if isinstance(data, str) and mime_type.lower() in {"text/plain", "text/html"}:
-            decoded, truncated = _decode_text_part(data, mime_type)
+            decoded, truncated, formatted = _decode_text_part(data, mime_type, _part_charset(part))
             body_truncated = body_truncated or truncated
             if mime_type.lower() == "text/plain":
                 plain_bodies.append(decoded)
             else:
                 html_bodies.append(decoded)
+                if formatted is not None:
+                    formatted_html.append(formatted)
+                    body_truncated = body_truncated or formatted.truncated
         elif data is not None and not isinstance(data, str):
             raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
         child_parts = part.get("parts", [])
@@ -621,9 +745,13 @@ def _extract_mime(
         selected = _combine_text(html_bodies)
     else:
         selected = None
+    selected_html = _combine_text(formatted_html) if formatted_html else None
     return (
         selected,
-        body_truncated or (selected.truncated if selected else False),
+        selected_html,
+        body_truncated
+        or (selected.truncated if selected else False)
+        or (selected_html.truncated if selected_html else False),
         tuple(attachments),
         attachments_truncated,
     )
@@ -653,10 +781,30 @@ def _validated_mime_type(value: str) -> str:
     return value
 
 
-def _decode_text_part(data: str, mime_type: str) -> tuple[GmailUntrustedText, bool]:
+def _part_charset(part: dict[str, Any]) -> str:
+    headers = part.get("headers", [])
+    if not isinstance(headers, list):
+        raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
+    for header in headers:
+        if not isinstance(header, dict):
+            raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
+        name, value = header.get("name"), header.get("value")
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
+        if name.casefold() == "content-type":
+            message = Message()
+            message["content-type"] = value[:1024]
+            return message.get_content_charset("utf-8") or "utf-8"
+    return "utf-8"
+
+
+def _decode_text_part(
+    data: str, mime_type: str, charset: str = "utf-8"
+) -> tuple[GmailUntrustedText, bool, GmailUntrustedText | None]:
     maximum_encoded = ((_MAX_TEXT_BODY_BYTES + 2) // 3) * 4 + 4
-    if len(data) > maximum_encoded:
-        return GmailUntrustedText(text="", truncated=True), True
+    oversized = len(data) > maximum_encoded
+    if oversized:
+        data = data[: (_MAX_TEXT_BODY_BYTES // 3) * 4]
     padded = data + "=" * (-len(data) % 4)
     try:
         decoded = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
@@ -666,17 +814,29 @@ def _decode_text_part(data: str, mime_type: str) -> tuple[GmailUntrustedText, bo
         decoded = decoded[:_MAX_TEXT_BODY_BYTES]
         truncated = True
     else:
-        truncated = False
-    text = decoded.decode("utf-8", errors="replace")
+        truncated = oversized
+    try:
+        text = decoded.decode(charset, errors="replace")
+    except LookupError:
+        text = decoded.decode("utf-8", errors="replace")
+    formatted = None
     if mime_type.lower() == "text/html":
         parser = _HTMLTextExtractor(_MAX_TEXT_BODY_BYTES)
+        safe_html = _SafeEmailHTML()
         try:
             parser.feed(text)
             parser.close()
+            safe_html.feed(text)
+            safe_html.close()
         except Exception:  # noqa: BLE001 - malformed email HTML is untrusted data
             raise GmailApiError("GMAIL_MALFORMED_RESPONSE") from None
         text = parser.text
-    return GmailUntrustedText(text=text, truncated=truncated), truncated
+        html_text = "".join(safe_html.parts)
+        formatted = GmailUntrustedText(
+            text=html_text[:_MAX_TEXT_BODY_BYTES],
+            truncated=truncated or len(html_text) > _MAX_TEXT_BODY_BYTES,
+        )
+    return GmailUntrustedText(text=text, truncated=truncated), truncated, formatted
 
 
 def _combine_text(parts: list[GmailUntrustedText]) -> GmailUntrustedText:

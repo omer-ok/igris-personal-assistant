@@ -8,6 +8,7 @@ from app.integrations.google.auth.oauth import OAuthOperationError
 from app.integrations.google.auth.scopes import ScopeGroup
 from app.integrations.google.gmail.client import GmailApiClient, GmailApiError
 from app.integrations.google.gmail.schemas import (
+    GmailAttachmentInput,
     GmailAttachmentMetadataList,
     GmailLabelList,
     GmailListMessagesInput,
@@ -89,6 +90,12 @@ class GmailService:
     ) -> GmailAttachmentMetadataList:
         return await self._with_credential(
             lambda token: self._client.list_attachment_metadata(token, request)
+        )
+
+    async def get_attachment_bytes(self, request: GmailAttachmentInput) -> bytes:
+        """Fetch bytes only for a caller that has independently authorized the exact attachment."""
+        return await self._with_credential(
+            lambda token: self._client.get_attachment_bytes(token, request)
         )
 
     async def _with_credential(self, operation):

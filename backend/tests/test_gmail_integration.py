@@ -338,7 +338,7 @@ async def test_malformed_oversized_and_untrusted_email_content_are_bounded_witho
     try:
         bounded = await service.get_message(GmailMessageInput(message_id="message1"))
         assert bounded.body_truncated is True
-        assert bounded.body_text is not None and bounded.body_text.text == ""
+        assert bounded.body_text is not None and bounded.body_text.text.startswith("x" * 100)
         assert len(bounded.attachments) == 10
         assert bounded.attachments_truncated is True
         assert bounded.attachments[0].filename.text == PRIVATE_EMAIL_TEXT[:256]

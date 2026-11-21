@@ -85,6 +85,26 @@ def stack(
     return api, service, PlacesMCPClient(service), http_client
 
 
+async def test_large_search_projection_preserves_bounded_results_and_reports_omissions(monkeypatch):
+    monkeypatch.setattr(
+        "app.integrations.google.places.client._MAX_RESPONSE_SERIALIZED_BYTES", 2200
+    )
+
+    def handler(_):
+        return httpx.Response(200, json={"places": [place(place_id=f"place{i}") for i in range(5)]})
+
+    _, service, _, http = stack(handler)
+    try:
+        result = await service.search_places(PlaceTextSearchInput(query="cafes", max_results=5))
+        assert 0 < result.result_count < 5
+        assert result.truncated and result.warnings
+        assert [p.place_id for p in result.places] == [
+            f"place{i}" for i in range(result.result_count)
+        ]
+    finally:
+        await http.aclose()
+
+
 def context(*, task_id="places-task", permissions=()):
     return build_runtime_context(
         task_id=task_id,

@@ -14,6 +14,7 @@ from uuid import uuid4
 from langchain_core.tools import StructuredTool
 from pydantic import Field
 
+from app.activity import emit_workflow_event
 from app.budgets import ModelCallBudget
 from app.contracts import (
     AgentTaskRequest,
@@ -169,9 +170,14 @@ class EvaluatedWorkflow:
 
         def event(name: str) -> None:
             try:
-                events.append(
-                    TraceEvent(event=name, task_id=context.task_id, timestamp=supervisor._clock())
+                observed = TraceEvent(
+                    event=name, task_id=context.task_id, timestamp=supervisor._clock()
                 )
+                events.append(observed)
+                # Terminal status is streamed only after the complete chat
+                # response survives timeout checks and projection.
+                if name not in {"workflow_completed", "workflow_failed", "approval_required"}:
+                    emit_workflow_event(name, observed.timestamp)
             except Exception:  # noqa: BLE001 - trace clock cannot expose details
                 events.append(
                     TraceEvent(

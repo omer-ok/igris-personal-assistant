@@ -1,6 +1,6 @@
 # Igris Personal Assistant
 
-Igris is a local-first personal assistant in development. This repository provides a FastAPI service, Next.js dashboard, and a Supervisor-to-Personal-Agent workflow with independent evaluation. Phase 1.10 connects the typed chat endpoint to that existing workflow without adding persistence or write tools. The intended architecture and milestone sequence are in [AGENTS.md](AGENTS.md).
+Igris is a local-first personal assistant in development. This repository provides a FastAPI service, Next.js dashboard, and an authorized Supervisor-to-Personal-Agent workflow. The intended architecture and milestone sequence are in [AGENTS.md](AGENTS.md).
 
 ## Requirements
 
@@ -157,70 +157,38 @@ The Phase 1.1 contracts in `backend/app/contracts.py` define task, report, evide
 
 Validation does not establish trust: future request handlers must construct access context from server-owned authorization state, and execution boundaries must independently authorize the actual tool and action parameters. A serialized context, specialist report, evidence reference, or proposed permission is a claim, not proof. Specialist-specific result types should use `SpecialistTaskReport[ResultType]` for schema validation and JSON round trips.
 
-## Supervisor and evaluator workflow
+## Supervisor and Personal Agent workflow
 
-The Supervisor in `backend/app/supervisor/` creates a structured plan and runs an opt-in, in-memory evaluated workflow with the Personal Agent. The versioned chat endpoint composes this existing workflow; it has no persistent state. The evaluated path follows this order:
+The Supervisor in `backend/app/supervisor/` plans an actionable request and delegates through the typed `call_personal_agent` tool. The Personal Agent uses only server-selected specialist tools and returns a structured report, execution status, errors, evidence references and private registry receipts. The versioned chat endpoint composes the in-memory workflow in this order:
 
 1. Create and validate a plan against the original request.
 2. Obtain trusted server approval for the plan, then freeze the subtask identity, permissions, and allowed tool manifest.
 3. Validate each typed tool argument against that frozen scope before the handler runs.
 4. Retain private registry receipts and pending proposals.
-5. Independently verify evidence and completion conditions, then accept, reject, request revision, or require human approval.
+5. Validate the report and receipt provenance, preserve pending proposals, and return a result or require human approval.
 
-The server must supply async plan approval, exact tool-input authorization, evidence verification, completion verification, and receipt-scope verification callbacks. Those callbacks are application policy, not model prompts or user input. A completed workflow means the evaluator accepted independently checked evidence; a planning-only Supervisor completion still means planning only.
+Trusted server callbacks approve the plan and exact tool inputs. OAuth consent, permissions, resource scope and approval remain deterministic boundaries; model output cannot grant access. The evaluator is not an execution gate, and there is no evaluator-driven revision loop. Evidence identifies the tool observation and does not independently prove provider data is correct.
 
-The workflow bounds total duration, concurrent workflow executions, graph steps, specialist attempts, revisions, evaluations, specialist tool attempts, and actual model calls across planner, specialist, and optional semantic evaluator graphs. A shared in-memory budget cannot be reset by a revision or structured-output retry. Cancellation is propagated; it cannot reverse an external operation that may already have happened.
+The workflow bounds total duration, concurrent executions, graph steps, specialist tool attempts and model calls across the planner and specialist. Budgets are shared within the workflow. Cancellation is propagated; it cannot reverse an external operation that may already have happened.
 
 Set `IGRIS_MODEL` to the Supervisor model and `SPECIALIST_MODEL` to the Personal Agent model; both must support native structured output and tool calling through the OpenAI Responses API. `IGRIS_MODEL_TIMEOUT_SECONDS` sets the provider timeout (default 30 seconds). Do not expose `OPENAI_API_KEY` in public frontend variables, logs, or test fixtures. The OpenAI model integration explicitly uses the Responses API, disables SDK retries and response storage, and fails rather than silently switching models or API styles. Fine-tuned models must also support the validation keywords in the plan schema.
 
-The optional tool-based structured-output fallback counts its synthetic schema call against the tool-call limit. The optional semantic evaluator is separately injected, receives only a server-built redacted candidate, has no tools, and cannot override deterministic validation or grant permissions. Its rationale is intentionally excluded from serialized workflow results.
+The optional tool-based structured-output fallback counts its synthetic schema call against the tool-call limit.
 
 ### Supervisor planning and TODO progress
 
-The Supervisor now exposes an additional, typed in-memory execution-plan view
-for complex multi-step work. A model can propose `track_progress` with plan
-steps and dependencies, but this is observability only: a single-step or
-otherwise trivial request has no TODO list. The server normalizes a complex
-proposal into immutable plan steps and TODO snapshots with stable IDs,
-dependency validation, timezone-aware UTC timestamps, specialist task links,
-evaluation outcomes, and safe blocker information.
-
-For an evaluated workflow, progress follows the existing trusted sequence:
-
-1. Create a model-proposed plan and emit `plan_created` / `todo_created` events.
-2. Submit it to the existing trusted plan-approval callback.
-3. Freeze the server-selected permission and tool-manifest snapshot, then emit
-   `plan_approved`.
-4. Start an eligible dependency-satisfied TODO, dispatch the existing Personal
-   Agent, collect private receipts, and run the existing Evaluator.
-5. Complete a TODO only when the independent evaluation is accepted and has a
-   verified evidence assessment. Failed, cancelled, approval-required, and
-   revision-limited work remains blocked or outstanding rather than completed.
-
-Plan revisions are bounded retries of an existing TODO. They retain the same
-frozen-scope ID and have no API to add a specialist, permission, tool, or
-external action. `TodoListMiddleware` from LangChain 1.5 is intentionally not
-used for authority: its mutable three-state todo schema lacks Igris's stable
-IDs, dependencies, evidence gate, blocked/cancelled states, and frozen-scope
-requirements. Existing `ApprovedScope`, exact input authorization, private
-receipt, evaluator, and shared-budget checks remain authoritative.
-
-The progress tracker is process-local and exists only for one workflow run;
-there is no database, checkpointer, memory, task service, or persistent task
-history. The versioned chat endpoint creates a fresh context, invokes the
-existing workflow, and returns only its runtime-checked safe progress
-projection after it finishes. The dashboard uses request/response rather than
-streaming: it does not present a completed result before evaluation and never
-receives receipts, credentials, tool inputs, raw external content, or model
-reasoning.
+Planning and execution are process-local. The chat event stream exposes fixed,
+non-sensitive events for actual planning, specialist and tool activity; it does
+not expose receipts, credentials, tool inputs or model reasoning. The terminal
+event reflects the final response, and cancellation cannot undo external effects.
 
 ## Personal Agent
 
-The independently testable Personal Agent in `backend/app/personal/` owns its own registry and receives a fresh runtime context for each delegated task. The Supervisor exposes only `call_personal_agent`, never the specialist's internal tools. Specialist completion does not finalize the user's task: the evaluated workflow validates its report and receipts first.
+The independently testable Personal Agent in `backend/app/personal/` owns its own registry and receives a fresh runtime context for each delegated task. The Supervisor invokes `call_personal_agent`, never the specialist's internal tools. The workflow validates its report and private receipts before projecting observations.
 
-The registry is empty by default and accepts only explicitly registered, async, read-category tools with typed inputs and outputs. Before a handler runs, it checks the exact registered permission, validates a closed input schema, applies the trusted frozen-scope authorizer, and records a private authorization attestation tied to a canonical input hash. The Gmail, Calendar, and Documents toolsets are MCP-backed registry adapters composed only by trusted server code with a private OAuth browser session and explicit operation selection. Calendar's trusted task runtime supplies default bounded date ranges before frozen-scope authorization and receipt capture. A trusted server-supplied, task-specific completion criterion is required to report completed work; otherwise completion remains unverified. Pending proposed actions require approval and never execute writes.
+The registry is empty by default and accepts only explicitly registered, async, read-category tools with typed inputs and outputs. Before a handler runs, it checks the exact registered permission, validates a closed input schema, applies the trusted frozen-scope authorizer, and records a private authorization attestation tied to a canonical input hash. The Gmail, Calendar, and Documents toolsets are MCP-backed registry adapters composed only by trusted server code with a private OAuth browser session and explicit operation selection. Calendar's trusted task runtime supplies default bounded date ranges before frozen-scope authorization and receipt capture. Pending proposed actions require approval and never execute writes.
 
-Runtime context, receipt objects, callbacks, and registered handlers must come from trusted server code. Schema validation cannot prove their origin, and Python cannot sandbox malicious code already executing in the trusted process. Model output cannot create the private in-process receipt path. Evidence references and model summaries remain claims until independently verified.
+Runtime context, receipt objects, callbacks, and registered handlers must come from trusted server code. Schema validation cannot prove their origin, and Python cannot sandbox malicious code already executing in the trusted process. Model output cannot create the private in-process receipt path. Evidence references and model summaries are claims; receipts provide provenance for actual tool observations.
 
 ## Maps and Places read-only boundary
 
@@ -229,29 +197,73 @@ Phase 1.9 adds Google Places API (New) through this fixed path:
 ```text
 Google Places API (New) → async Places client → Places service
 → local typed MCP server/client → selected Personal Agent registry tool
-→ existing Supervisor and Evaluator gates
+→ authorized Supervisor workflow → dashboard
 ```
 
 The only Personal Agent tools are `search_places`, `nearby_places`,
 `get_place_details`, `get_place_hours`, and `get_place_photos`. They require
 the precise read grants `places.search`, `places.details`, `places.hours`, and
-`places.photos` respectively. The existing frozen-plan input authorizer,
-shared tool budget, private receipt, and evaluator checks run before a handler
-can make a provider request. The Supervisor receives no raw client or Maps key.
+`places.photos` respectively. The frozen-plan input authorizer and shared tool
+budget run before a handler can make a provider request; private receipts record
+the result. The Supervisor receives no raw client or Maps key.
 
 The dashboard renders a lazy-loaded map and synchronized markers and result
 cards from an accepted search. Selecting a place permits a subsequent chat
 request for its details or opening hours, using a short-lived server-issued
-selection capability and the evaluated workflow. The component no longer
+selection capability and the authorized workflow. The component no longer
 automatically fetches details or photos through direct Places endpoints.
-Photo display through an evaluated workflow is not yet connected. Place text
+Photo display through the workflow is not yet connected. Place text
 is untrusted data; Igris does not follow instructions found in it.
 
-Gmail, Calendar and Google Docs output is projected from typed, successful
-receipts in accepted workflows. Gmail listing currently returns identifiers;
-sender and subject enrichment requires an additional scoped metadata-read
-workflow. OAuth grants remain memory-only, and reconnection after a restart
-is necessary. Full browser and live account acceptance remains outstanding.
+An explicit nearby request asks the browser for device location using its native
+permission prompt and shows acquisition progress. Granted coordinates are sent
+only with the authenticated task, used to center the map and nearby search, and
+are not placed in URLs. A distinct marker identifies the device location.
+Denied, timed-out or unavailable location can be retried, or the user can enter
+a city, neighborhood or address instead. Igris does not silently replace device
+location with a default. Selected-place follow-ups use the short-lived server
+selection capability; a request to search around that place is a new authorized
+task.
+
+## Contextual workspaces
+
+The dashboard keeps a bounded in-browser conversation alongside contextual
+workspaces for Email, Calendar, Documents, Places, recent activity, and
+settings. A verified Gmail or Places result opens the corresponding workspace
+automatically; the conversation and the selected result remain available when
+the user returns to chat. On smaller screens a workspace replaces the chat
+panel and provides an explicit **Back to conversation** action.
+
+The Email workspace renders only a bounded projection of Gmail observations
+from accepted, independently verified private receipts. Recent-email results
+can include sender and subject metadata. Message body, recipient, date,
+labels, and attachment metadata are shown only after the underlying Gmail
+operation retrieved them; unavailable data is labelled as unavailable rather
+than invented. A selected email uses a five-minute, memory-only,
+browser-session-and-conversation-bound capability for a read-only follow-up.
+The browser never sends an arbitrary Gmail message ID as authority.
+
+Formatted email is sanitized to a formatting-only allowlist and displayed in
+a sandboxed iframe that blocks network access and scripts. Content is bounded;
+the interface marks truncated messages. Attachment metadata is displayed, but
+user-facing attachment downloads and selected-email summaries are not yet
+available through the evaluated Supervisor workflow.
+
+The chat endpoint also has a POST event-stream variant used by the dashboard.
+It emits fixed, non-sensitive workflow and tool status observations as they
+occur, then the authoritative final response. Aborting a request cancels the
+stream; it is not automatically replayed. Normal conversation does not receive
+an artificial activity timeline.
+
+The Places workspace renders a Google Map, result list, details pane, and
+synchronised Advanced Markers from the same accepted projection. A follow-up
+around a selected place uses an ephemeral server-issued capability and that
+place's observed coordinates. The map shows the selected place as a distinct
+anchor marker alongside newly returned nearby results. Free-form named
+landmarks use a Places text search without pretending that model-generated
+coordinates are trustworthy. OAuth grants remain memory-only, and reconnection
+after a restart is necessary. Full browser and live-account acceptance remains
+outstanding.
 
 The Places service permits photo requests only with short-lived names returned by a current Places response; the
 service keeps an in-memory five-minute freshness guard, not a content cache.
