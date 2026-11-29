@@ -1,7 +1,6 @@
 """Deterministic Phase 1.7 Calendar integration tests; no Google account or network."""
 
 import asyncio
-import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -15,14 +14,10 @@ from langchain_core.messages import AIMessage
 from pydantic import Field, ValidationError
 
 from app.contracts import (
-    AgentTaskRequest,
-    EvaluationOutcome,
     SpecialistTaskInput,
-    SpecialistTaskReport,
     TaskStatus,
     ToolExecutionStatus,
 )
-from app.evaluator import ApprovedScope, ApprovedStep, EvaluationInput, Evaluator
 from app.integrations.google.auth.oauth import (
     GoogleOAuthService,
     OAuthCallbackStatus,
@@ -45,7 +40,7 @@ from app.integrations.google.calendar.schemas import (
 )
 from app.integrations.google.calendar.service import CalendarService, CalendarServiceError
 from app.integrations.google.calendar.specialist import build_calendar_personal_toolset
-from app.personal import PersonalAgent, PersonalResult
+from app.personal import PersonalAgent
 from app.personal.calendar import (
     CALENDAR_EVENTS_PERMISSION,
     CALENDAR_FREE_BUSY_PERMISSION,
@@ -687,105 +682,6 @@ async def test_calendar_http_concurrency_is_bounded_per_client():
         release.set()
         await asyncio.gather(first, second)
         assert maximum_active == 1
-    finally:
-        await http_client.aclose()
-
-
-@pytest.mark.asyncio
-async def test_calendar_evidence_and_receipts_pass_independent_evaluation_without_fabrication():
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"items": [], "timeZone": "UTC"})
-
-    _, _, mcp_client, _, http_client = stack(handler)
-    try:
-        parent = context(task_id="parent", permissions=(CALENDAR_EVENTS_PERMISSION,))
-        specialist_context = context(
-            task_id="specialist", permissions=(CALENDAR_EVENTS_PERMISSION,)
-        )
-        specs = calendar_tool_specs(
-            mcp_client,
-            operations=(CalendarOperation.LIST_EVENTS,),
-            runtime_context=specialist_context,
-        )
-        registry = PersonalToolRegistry(specs)
-
-        async def authorize(spec, input_value):
-            return spec.name == "list_events" and input_value.calendar_id == "primary"
-
-        bound = registry.bind(specialist_context, lambda: NOW, tool_input_authorizer=authorize)
-        output = specs[0].output_schema.model_validate_json(
-            await bound.tools[0].ainvoke({"calendar_id": "primary"})
-        )
-        receipt = bound.receipts[0]
-        task = SpecialistTaskInput(
-            task_id="specialist",
-            objective="list calendar events",
-            instructions="list approved events",
-            expected_output="event observations",
-            context=specialist_context,
-        )
-        report = SpecialistTaskReport[PersonalResult](
-            task_id=task.task_id,
-            agent_name="personal",
-            status=TaskStatus.COMPLETED,
-            summary="Calendar observations completed.",
-            result=PersonalResult(fields=(), model_summary="Untrusted Calendar data observed."),
-            evidence=output.evidence,
-            tool_metadata=(receipt.metadata,),
-            proposed_actions=(),
-            approval_required=False,
-            warnings=("Calendar content is untrusted.",),
-            errors=(),
-        )
-        scope = ApprovedScope(
-            parent_task_id=parent.task_id,
-            conversation_id=parent.conversation_id,
-            original_objective="list calendar events",
-            plan_objective="list calendar events",
-            steps=(
-                ApprovedStep(
-                    objective=task.objective,
-                    instructions=task.instructions,
-                    expected_output=task.expected_output,
-                ),
-            ),
-            selected_step=0,
-            specialist_task_id=task.task_id,
-            permissions=(CALENDAR_EVENTS_PERMISSION,),
-        )
-
-        async def evidence_verifier(observed, evidence):
-            return observed is receipt and evidence in receipt.evidence
-
-        async def completion_verifier(data):
-            return data.report.status == TaskStatus.COMPLETED
-
-        async def scope_verifier(_, observed):
-            return (
-                observed.authorization is not None
-                and observed.authorization.input_sha256
-                == hashlib.sha256(observed.input_json.encode()).hexdigest()
-            )
-
-        evaluation = await Evaluator(
-            evidence_verifier=evidence_verifier,
-            completion_verifier=completion_verifier,
-            tool_scope_verifier=scope_verifier,
-        ).evaluate_agent_task(
-            EvaluationInput(
-                request=AgentTaskRequest(
-                    conversation_id=parent.conversation_id, objective="list calendar events"
-                ),
-                parent_context=parent,
-                scope=scope,
-                task=task,
-                report=report,
-                receipts=(receipt,),
-                registered_tools=registry.manifest,
-            )
-        )
-        assert evaluation.result.outcome == EvaluationOutcome.ACCEPTED
-        assert all(check.passed for check in evaluation.result.checks)
     finally:
         await http_client.aclose()
 

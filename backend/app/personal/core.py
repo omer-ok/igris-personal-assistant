@@ -2,7 +2,7 @@
 
 The model's response is untrusted text. It cannot choose permissions, evidence,
 actions, or task status. Completion requires a trusted, task-specific criterion
-over validated tool observations; this is not the later Supervisor evaluator.
+over validated tool observations.
 """
 
 import asyncio
@@ -41,7 +41,6 @@ from app.budgets import (
 )
 from app.contracts import (
     Contract,
-    EvaluationCheck,
     FailureInfo,
     ProposedAction,
     SpecialistResult,
@@ -158,19 +157,6 @@ class PersonalRun(Contract):
         return tuple(action for receipt in self._receipts for action in receipt.proposed_actions)
 
 
-_FEEDBACK = {
-    "identity": "Check that the assigned task and reported task match.",
-    "scope": "Keep the work within the assigned task scope.",
-    "permissions": "Use only authorized tools and inputs.",
-    "tool_execution": "Address unsuccessful tool execution.",
-    "receipts": "Provide the required tool execution records.",
-    "evidence": "Provide the required evidence through an authorized tool.",
-    "completion": "Address the unmet completion condition.",
-    "approval": "Do not proceed until the required approval is available.",
-    "semantics": "Address the stated task requirements more completely.",
-}
-
-
 # This function is installed by trusted application code, never selected or
 # supplied by the model. It must be specific to the exact task and receipts.
 CompletionCriterion = Callable[[SpecialistTaskInput, tuple[ToolObservation, ...]], Awaitable[bool]]
@@ -253,7 +239,6 @@ class PersonalAgent:
         model_budget: ModelCallBudget | None = None,
         max_tool_calls: int | None = None,
         tool_input_authorizer: ToolInputAuthorizer | None = None,
-        revision_feedback: tuple[EvaluationCheck, ...] = (),
         recursion_limit: int | None = None,
     ) -> PersonalRun:
         """Execute one task using only the per-run registry and trusted context."""
@@ -266,17 +251,6 @@ class PersonalAgent:
             or not 1 <= recursion_limit <= self.limits.recursion_limit
         ):
             raise ValueError("invalid recursion limit")
-        if len(revision_feedback) > 32 or any(
-            not isinstance(check, EvaluationCheck) for check in revision_feedback
-        ):
-            raise ValueError("invalid revision feedback")
-        # Explanation text and unknown identifiers can originate from a model.
-        # Only fixed server-defined check messages are passed to the specialist.
-        feedback = tuple(
-            _FEEDBACK[check.name]
-            for check in revision_feedback
-            if not check.passed and check.name in _FEEDBACK
-        )
         task = SpecialistTaskInput.model_validate(task.model_dump())
         events: list[PersonalTraceEvent] = []
         deadline = asyncio.get_running_loop().time() + self.limits.timeout_seconds
@@ -352,7 +326,20 @@ class PersonalAgent:
             agent = create_agent(
                 model=self._model,
                 tools=list(bound.tools),
-                system_prompt=_SYSTEM_PROMPT,
+                system_prompt=(
+                    _SYSTEM_PROMPT
+                    + " An argument-free read tool has its required inputs already bound by "
+                    "trusted server code. Invoke it for the requested operation; do not "
+                    "ask the user for inputs that its schema does not accept. A narrative "
+                    "without a tool observation does not complete a tool-backed task."
+                    + (
+                        " For this task, nearby_places already has a server-authorized "
+                        "location and category. For a nearby search call nearby_places "
+                        "with an empty object; do not ask for or invent coordinates."
+                        if "nearby_places" in self._registry.manifest
+                        else ""
+                    )
+                ),
                 middleware=[
                     *(
                         [SharedModelCallLimitMiddleware(model_budget)]
@@ -380,11 +367,6 @@ class PersonalAgent:
                                         f"User timezone: {task.context.timezone}\n"
                                         f"Objective: {task.objective}\nInstructions: {task.instructions}\n"
                                         f"Expected output: {task.expected_output}"
-                                        + (
-                                            "\nRevision checks: " + " ".join(feedback)
-                                            if feedback
-                                            else ""
-                                        )
                                     )
                                 )
                             ]
@@ -480,6 +462,17 @@ class PersonalAgent:
                     "completed",
                 )
             else:
+                if not observations:
+                    logging.getLogger("igris").warning(
+                        "specialist_no_tool_observation",
+                        extra={
+                            "safe_metadata": {
+                                "stage": "personal_execution",
+                                "failure_code": "SPECIALIST_NO_TOOL_OBSERVATION",
+                                "tool_count": 0,
+                            }
+                        },
+                    )
                 status, summary, trace_name = (
                     TaskStatus.NEEDS_REVISION,
                     "Task completion is not verified.",

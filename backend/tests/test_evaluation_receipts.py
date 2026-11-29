@@ -1,4 +1,4 @@
-"""Trust-boundary regressions for the evaluator's in-memory receipts."""
+"""Trust-boundary regressions for private in-memory tool receipts."""
 
 import asyncio
 import hashlib
@@ -13,7 +13,6 @@ from pydantic import Field
 from app.contracts import (
     ActionParameter,
     Contract,
-    EvaluationCheck,
     ProposedAction,
     SpecialistTaskInput,
     TaskStatus,
@@ -333,16 +332,10 @@ async def test_failed_run_keeps_proposal_receipt_private_and_out_of_model_dump()
 
 
 @pytest.mark.asyncio
-async def test_revision_feedback_uses_only_fixed_safe_messages():
-    sentinel = "INJECTED_PRIVATE_DIAGNOSTIC"
+async def test_personal_agent_rejects_obsolete_revision_feedback():
     model = FakeModel(responses=[call("PersonalDraft", {"summary": "No completion"})])
-    run = await PersonalAgent(model, response_mode="tool", clock=lambda: NOW).run(
-        task(),
-        revision_feedback=(
-            EvaluationCheck(name="evidence", passed=False, explanation=sentinel),
-            EvaluationCheck(name=sentinel, passed=False, explanation=sentinel),
-        ),
-    )
-    assert run.report.status == TaskStatus.NEEDS_REVISION
-    assert any("required evidence" in message for message in model.observed)
-    assert all(sentinel not in message for message in model.observed)
+    with pytest.raises(TypeError, match="revision_feedback"):
+        await PersonalAgent(model, response_mode="tool", clock=lambda: NOW).run(
+            task(), revision_feedback=("untrusted",)
+        )
+    assert not model.observed

@@ -9,19 +9,23 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from threading import Lock
-from typing import Any
+from typing import Any, Protocol
 
 from pydantic import Field
 
 from app.contracts import Contract
 from app.integrations.google.gmail.schemas import (
+    GmailFetchMessagesOutput,
     GmailGetMessageMetadataOutput,
     GmailGetMessageOutput,
     GmailGetThreadOutput,
     GmailListMessagesOutput,
+    GmailMessage,
     GmailMessageMetadata,
     GmailRecentMessagesOutput,
+    GmailRetrievalFailure,
     GmailSearchMessagesOutput,
+    gmail_messages_digest,
 )
 from app.receipt_projection import authorized_observations
 
@@ -51,6 +55,7 @@ class EmailMessage(Contract):
 class EmailWorkspaceResult(Contract):
     messages: tuple[EmailMessage, ...] = Field(max_length=50)
     has_more: bool = False
+    failures: tuple[GmailRetrievalFailure, ...] = Field(default=(), max_length=50)
 
 
 def _message(value: GmailMessageMetadata) -> EmailMessage:
@@ -133,7 +138,47 @@ def verified_email_from_run(run: Any) -> EmailWorkspaceResult | None:
                 return EmailWorkspaceResult(
                     messages=tuple(_message(item) for item in output.thread.messages),
                     has_more=output.thread.messages_truncated,
+                    failures=output.thread.failures,
                 )
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return None
+
+
+class GmailCaptureResolver(Protocol):
+    def resolve(self, digest: str) -> tuple[GmailMessage, ...] | None: ...
+
+
+def verified_captured_email_from_run(
+    run: Any, capture: GmailCaptureResolver
+) -> EmailWorkspaceResult | None:
+    """Join a private capture only to its successful, authorized receipt digest."""
+
+    for receipt in reversed(tuple(authorized_observations(run))):
+        if (
+            receipt.metadata.tool_name
+            not in {
+                "gmail_fetch_messages",
+                "gmail_get_message",
+            }
+            or not receipt.output_json
+        ):
+            continue
+        try:
+            output = GmailFetchMessagesOutput.model_validate_json(receipt.output_json)
+            if output.evidence != receipt.evidence:
+                continue
+            messages = capture.resolve(output.capture_sha256)
+            if messages is None or gmail_messages_digest(messages) != output.capture_sha256:
+                continue
+            references = tuple((item.message_id, item.thread_id) for item in output.messages)
+            if references != tuple((item.message_id, item.thread_id) for item in messages):
+                continue
+            return EmailWorkspaceResult(
+                messages=tuple(_message(item) for item in messages),
+                has_more=output.has_more,
+                failures=output.failures,
+            )
         except (TypeError, ValueError, AttributeError):
             continue
     return None

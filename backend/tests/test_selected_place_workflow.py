@@ -7,8 +7,8 @@ from typing import Any
 import httpx
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
-from langchain_core.messages import AIMessage
-from pydantic import SecretStr
+from langchain_core.messages import AIMessage, SystemMessage
+from pydantic import Field, SecretStr
 
 from app.agent_runtime import ChatExecutionService
 from app.config import Settings
@@ -21,8 +21,16 @@ PLACE_ID = "ChIJfixture_1"
 
 
 class ScriptedModel(FakeMessagesListChatModel):
+    system_messages: list[str] = Field(default_factory=list)
+
     def bind_tools(self, tools: Any, **kwargs: Any) -> "ScriptedModel":
         return self
+
+    def _generate(self, messages: Any, *args: Any, **kwargs: Any) -> Any:
+        self.system_messages.extend(
+            str(message.content) for message in messages if isinstance(message, SystemMessage)
+        )
+        return super()._generate(messages, *args, **kwargs)
 
 
 def structured(value: dict[str, Any]) -> AIMessage:
@@ -68,7 +76,7 @@ async def test_places_model_query_is_normalized_to_user_scope_before_provider(mo
                 responses=[
                     tool_call(
                         "search_places",
-                        {"query": "invented unrelated location", "included_type": "bar"},
+                        {},
                     ),
                     structured({"summary": "Search complete."}),
                 ]
@@ -140,14 +148,14 @@ async def test_selected_place_follows_accepted_search_through_scope_and_receipt_
             planner(objective),
             ScriptedModel(
                 responses=[
-                    tool_call("search_places", {"query": "cafes Karachi"}),
+                    tool_call("search_places", {}),
                     structured({"summary": "Search complete."}),
                 ]
             ),
             planner(effective_followup),
             ScriptedModel(
                 responses=[
-                    tool_call("get_place_hours", {"place_id": PLACE_ID}),
+                    tool_call("get_place_hours", {}),
                     structured({"summary": "Hours found."}),
                 ]
             ),
@@ -183,7 +191,10 @@ async def test_selected_place_follows_accepted_search_through_scope_and_receipt_
             place_selection_token=first.place_selection_token,
         )
         assert second.status == TaskStatus.COMPLETED
-        assert "Monday: 9 AM" in second.message
+        assert second.place_hours is not None
+        assert (
+            "Monday: 9 AM" in second.place_hours.regular_opening_hours.weekday_descriptions[0].text
+        )
         assert any(
             tool["tool_name"] == "get_place_hours" and tool["status"] == "succeeded"
             for tool in second.tools
@@ -199,7 +210,8 @@ async def test_selected_place_follows_accepted_search_through_scope_and_receipt_
         )
         assert denied.status == TaskStatus.FAILED
         assert denied.places is None
-        assert any(tool["status"] == "denied" for tool in denied.tools)
+        assert any(tool["status"] in {"denied", "failed"} for tool in denied.tools)
+        # A selected-place tool accepts no model IDs; extra arguments fail before a handler.
         assert requests == ["/v1/places:searchText", f"/v1/places/{PLACE_ID}"]
     finally:
         await provider_client.aclose()
@@ -225,29 +237,24 @@ async def test_nearby_followup_uses_only_coordinates_from_verified_selected_resu
     objective = "Find mosques in Karachi"
     followup = "Show coffee shops near Masjid Quba"
     effective = f"{followup} (selected place ID: {PLACE_ID})"
+    nearby_planner = planner(effective)
+    nearby_specialist = ScriptedModel(
+        responses=[
+            tool_call("nearby_places", {}),
+            structured({"summary": "Nearby places found."}),
+        ]
+    )
     models = iter(
         [
             planner(objective),
             ScriptedModel(
                 responses=[
-                    tool_call("search_places", {"query": "mosques Karachi"}),
+                    tool_call("search_places", {}),
                     structured({"summary": "Search complete."}),
                 ]
             ),
-            planner(effective),
-            ScriptedModel(
-                responses=[
-                    tool_call(
-                        "nearby_places",
-                        {
-                            "center": {"latitude": 1, "longitude": 2},
-                            "radius_meters": 1000,
-                            "included_types": ["cafe"],
-                        },
-                    ),
-                    structured({"summary": "Nearby places found."}),
-                ]
-            ),
+            nearby_planner,
+            nearby_specialist,
         ]
     )
     monkeypatch.setattr("app.agent_runtime.create_openai_model", lambda _: next(models))
@@ -287,5 +294,11 @@ async def test_nearby_followup_uses_only_coordinates_from_verified_selected_resu
         }
         assert request["includedTypes"] == ["cafe"]
         assert result.evidence
+        assert "server-authorized location" in " ".join(nearby_planner.system_messages)
+        assert "call nearby_places with an empty object" in " ".join(
+            nearby_specialist.system_messages
+        )
+        assert "24.86" not in " ".join(nearby_planner.system_messages)
+        assert "24.86" not in " ".join(nearby_specialist.system_messages)
     finally:
         await client.aclose()

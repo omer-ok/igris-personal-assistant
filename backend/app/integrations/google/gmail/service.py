@@ -1,6 +1,7 @@
 """Server-bound Gmail operations that acquire OAuth credentials privately."""
 
 import asyncio
+import secrets
 from collections.abc import Iterable
 from typing import Protocol
 
@@ -63,6 +64,15 @@ class GmailService:
         self._browser_session_id = browser_session_id
         self._client = client
 
+    def is_bound_to_session(self, browser_session_id: str) -> bool:
+        """Check session ownership without exposing the service's private session ID."""
+        return (
+            isinstance(browser_session_id, str)
+            and browser_session_id.isascii()
+            and self._browser_session_id.isascii()
+            and secrets.compare_digest(self._browser_session_id, browser_session_id)
+        )
+
     async def search_messages(self, request: GmailSearchMessagesInput) -> GmailMessagePage:
         return await self._with_credential(
             lambda token: self._client.search_messages(token, request)
@@ -104,10 +114,17 @@ class GmailService:
                 browser_session_id=self._browser_session_id,
                 required_scope_groups=(ScopeGroup.GMAIL,),
             )
-        except OAuthOperationError:
-            # OAuth failure names are intentionally not copied into tool-visible
-            # details. Both missing and revoked grants require a fresh consent.
-            raise GmailServiceError("GMAIL_AUTHORIZATION_REQUIRED") from None
+        except OAuthOperationError as exc:
+            # A transient refresh failure does not revoke the user's consent.
+            code = (
+                "GMAIL_AUTHORIZATION_REQUIRED"
+                if exc.code
+                in {"reauthorization_required", "invalid_grant", "invalid_browser_session"}
+                else "GMAIL_TIMEOUT"
+                if exc.code == "oauth_network_timeout"
+                else "GMAIL_UPSTREAM_ERROR"
+            )
+            raise GmailServiceError(code) from None
         try:
             return await operation(token)
         except GmailApiError as exc:

@@ -3,6 +3,7 @@
 from collections.abc import Iterable
 from enum import StrEnum
 
+from app.contracts import Contract
 from app.integrations.google.places.mcp_client import PlacesMCPClient, PlacesMCPError
 from app.integrations.google.places.schemas import (
     GetPlaceDetailsOutput,
@@ -40,6 +41,14 @@ class PlacesOperation(StrEnum):
     GET_PLACE_DETAILS = "get_place_details"
     GET_PLACE_HOURS = "get_place_hours"
     GET_PLACE_PHOTOS = "get_place_photos"
+
+
+class NearbyPlacesToolInput(Contract):
+    """The server has already bound the authorized location and search scope."""
+
+
+class PlaceSearchToolInput(Contract):
+    """The server has already bound the authorized text query and optional local bias."""
 
 
 def places_tool_specs(
@@ -105,12 +114,14 @@ def places_tool_specs(
         specs.append(
             _spec(
                 "nearby_places",
-                "Find nearby Places read-only using a bounded geographic circle and type filter.",
+                "Find nearby Places using the current task's server-authorized location and "
+                "type filter. The location is already supplied; call with no arguments.",
                 PLACES_SEARCH_PERMISSION,
                 PlaceNearbySearchInput,
                 NearbyPlacesOutput,
                 nearby_places,
                 input_normalizer=lambda _: nearby_request.model_copy(deep=True),
+                model_input_schema=NearbyPlacesToolInput,
             )
         )
     if PlacesOperation.GET_PLACE_DETAILS in selected:
@@ -203,6 +214,7 @@ def _spec(
     handler,
     *,
     input_normalizer=None,
+    model_input_schema=None,
 ) -> PersonalToolSpec:
     return PersonalToolSpec(
         name=name,
@@ -213,4 +225,5 @@ def _spec(
         handler=handler,
         timeout_seconds=20,
         input_normalizer=input_normalizer,
+        model_input_schema=model_input_schema,
     )

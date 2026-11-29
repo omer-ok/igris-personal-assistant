@@ -1,9 +1,10 @@
 # Google OAuth, Gmail, Calendar, Documents, Maps, and Places integration (Phases 1.5–1.10)
 
-This document describes the local, memory-only OAuth foundation and its
-read-only Gmail, Calendar, Documents, and Places integrations. Persistent
-storage remains out of scope. OAuth credentials are held in process memory
-only and must be re-authorized after a backend restart.
+This document describes the local OAuth foundation and its read-only Gmail,
+Calendar, Documents, and Places integrations. Gmail refresh credentials now use
+the explicitly approved [macOS Keychain store](gmail-keychain.md), with access
+tokens cached in memory. Calendar/Documents credentials and pending OAuth state
+remain process-local and require reauthorization after a backend restart.
 
 ## Google Cloud setup
 
@@ -243,10 +244,10 @@ or tokens into an issue, log, or chat.
 
 ## Phase 1.10 chat workflow authorization
 
-The running chat endpoint uses the existing Supervisor → Personal Agent → MCP
-→ Evaluator workflow only after a browser session has an actual matching
-read-only grant. It does not simulate consent and it never sends the browser
-session, OAuth credentials, or tokens to an agent.
+The running chat endpoint uses the Supervisor → Personal Agent → MCP →
+authorized-receipt-projection workflow only after a browser session has an
+actual matching read-only grant. It does not simulate consent and it never
+sends the browser session, OAuth credentials, or tokens to an agent.
 
 For a local manual read-only test:
 
@@ -259,7 +260,8 @@ For a local manual read-only test:
    API callers receive the typed status and named scope groups.
 4. Review the restored request and submit it again. The HttpOnly local session is forwarded only by the Next.js
    server proxy to FastAPI; the UI receives only final safe status, progress,
-   tool status, and evidence references after evaluation.
+tool status, and evidence references after deterministic receipt-provenance
+checks.
 
 If consent is denied, partial, expired, revoked, or the backend restarts,
 authorize again. The pending prompt is retained for review, but earlier
@@ -278,5 +280,5 @@ raw provider responses and credentials are not returned or logged.
 An explicit request for the latest five emails selects a bounded read-only
 operation: it lists up to five messages, then retrieves only sender and subject
 metadata for those returned identifiers. A validated result is displayed only
-after the existing receipt and evaluator checks. Live account acceptance must
-be recorded separately from mocked tests.
+after the existing authorized receipt-provenance checks. Live account
+acceptance must be recorded separately from mocked tests.

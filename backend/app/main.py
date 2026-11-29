@@ -4,10 +4,10 @@ import asyncio
 import hmac
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Literal, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -15,7 +15,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.activity import ActivityEvent, activity_sink
@@ -25,11 +25,14 @@ from app.agent_runtime import (
     ChatExecution,
     ChatExecutionService,
     ChatHistoryTurn,
+    ChatLocationContext,
     ChatLocationRequest,
+    select_capabilities,
 )
 from app.config import Settings, get_settings
 from app.contracts import FailureInfo, TaskStatus
 from app.email_workspace import EmailWorkspaceResult
+from app.gmail_pending import GmailPending
 from app.integrations.google.auth.oauth import (
     DEFAULT_SCOPE_GROUPS,
     DisconnectResult,
@@ -52,9 +55,12 @@ from app.integrations.google.places.schemas import (
     map_response,
 )
 from app.integrations.google.places.service import PlacesService, PlacesServiceError
+from app.location_capabilities import LocationCapabilities
+from app.personal.registry import RegistryToolError
 
 MAX_REQUEST_BYTES = 16_384
 GOOGLE_OAUTH_SESSION_COOKIE = "igris_google_oauth_session"
+GMAIL_COOKIE_MAX_AGE = 365 * 24 * 60 * 60
 # The browser hands the HttpOnly session only to local API routes.  The Next
 # BFF needs it on ``/api/v1/chat`` to forward the session to FastAPI; it never
 # becomes readable from browser JavaScript or part of a model/tool input.
@@ -64,6 +70,36 @@ GOOGLE_OAUTH_CALLBACK_PATH = "/api/v1/integrations/google/callback"
 # Fixed, non-sensitive diagnostics only. Provider descriptions, state, codes,
 # cookies and credentials must never cross the response or logging boundary.
 OAUTH_FAILURES: dict[str, tuple[str, str, str]] = {
+    "gmail_storage_unavailable": (
+        "GMAIL_STORAGE_UNAVAILABLE",
+        "Gmail could not access macOS Keychain. Unlock the login Keychain and allow Igris access, then retry.",
+        "storage",
+    ),
+    "gmail_storage_invalid": (
+        "GMAIL_STORAGE_UNAVAILABLE",
+        "The saved Gmail credential is invalid. Repair the Igris item in Keychain Access and reconnect.",
+        "storage",
+    ),
+    "gmail_storage_changed": (
+        "GMAIL_STORAGE_UNAVAILABLE",
+        "Gmail storage changed. Retry with only one backend running.",
+        "storage",
+    ),
+    "gmail_refresh_token_missing": (
+        "GMAIL_REFRESH_TOKEN_MISSING",
+        "Google did not provide offline Gmail access. Reconnect and grant consent; persistence was not established.",
+        "storage",
+    ),
+    "gmail_account_session_mismatch": (
+        "GMAIL_ACCOUNT_SESSION_MISMATCH",
+        "Use the browser that connected Gmail to disconnect it first.",
+        "session",
+    ),
+    "gmail_identity_unavailable": (
+        "GMAIL_IDENTITY_UNAVAILABLE",
+        "Gmail account identity could not be verified. Retry connecting.",
+        "identity",
+    ),
     "invalid_authorization_state": (
         "OAUTH_STATE_MISMATCH",
         "Authorization expired or did not match this browser. Please reconnect.",
@@ -229,6 +265,42 @@ class HealthResponse(BaseModel):
     status: Literal["ok"] = "ok"
 
 
+class LocationCapabilityRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=8, max_length=128)
+    ]
+    location_capability_token: Annotated[
+        str, StringConstraints(min_length=32, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    ]
+
+
+class LocationCapabilityRevokeResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    revoked: bool
+
+
+class EmailAttachmentDownloadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=8, max_length=128)
+    ]
+    email_selection_token: Annotated[
+        str, StringConstraints(min_length=32, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    ]
+    message_id: Annotated[
+        str, StringConstraints(min_length=1, max_length=256, pattern=r"^[A-Za-z0-9_-]+$")
+    ]
+    attachment_id: Annotated[
+        str, StringConstraints(min_length=1, max_length=4096, pattern=r"^[A-Za-z0-9_-]+$")
+    ]
+
+
+class DeviceLocation(PlaceCoordinate):
+    accuracy_meters: float | None = Field(default=None, ge=0, le=100_000)
+    captured_at: AwareDatetime | None = None
+
+
 class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
@@ -237,7 +309,13 @@ class ChatRequest(BaseModel):
         | None
     ) = None
     history: tuple[ChatHistoryTurn, ...] = ()
-    location: PlaceCoordinate | None = None
+    location: DeviceLocation | None = None
+    location_capability_token: (
+        Annotated[
+            str, StringConstraints(min_length=32, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+        ]
+        | None
+    ) = None
     location_hint: (
         Annotated[
             str,
@@ -268,6 +346,12 @@ class ChatRequest(BaseModel):
         | None
     ) = None
 
+    @model_validator(mode="after")
+    def location_capability_requires_conversation(self) -> "ChatRequest":
+        if self.location_capability_token is not None and self.conversation_id is None:
+            raise ValueError("location capability requires a conversation")
+        return self
+
 
 class ChatExecutor(Protocol):
     async def execute(
@@ -278,6 +362,7 @@ class ChatExecutor(Protocol):
         conversation_id: str | None = None,
         history: tuple[ChatHistoryTurn, ...] = (),
         location: PlaceCoordinate | None = None,
+        location_capability_token: str | None = None,
         location_hint: str | None = None,
         selected_place_id: str | None = None,
         place_selection_token: str | None = None,
@@ -308,7 +393,13 @@ class ChatResponse(BaseModel):
     error: FailureInfo | None = None
     authorization_actions: tuple[ChatAuthorizationAction, ...] = ()
     location_request: ChatLocationRequest | None = None
+    location_context: ChatLocationContext | None = None
+    location_capability_token: str | None = None
     places: PlaceMapResponse | None = None
+    place_details: PlaceDetailsResponse | None = None
+    place_hours: PlaceHoursResponse | None = None
+    place_photos: PlacePhotosResponse | None = None
+    directions_url: str | None = None
     place_selection_token: str | None = None
     email: EmailWorkspaceResult | None = None
     email_selection_token: str | None = None
@@ -336,6 +427,7 @@ def create_app(
     google_oauth_service: GoogleOAuthService | None = None,
     places_service: PlacesService | None = None,
     chat_executor: ChatExecutor | None = None,
+    location_capabilities: LocationCapabilities | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings.log_level)
@@ -347,18 +439,30 @@ def create_app(
     if places_service is None and settings.google_maps_configured:
         places_client = PlacesApiClient(api_key=settings.google_maps_server_api_key)
         places_service = PlacesService(client=places_client)
+    locations = location_capabilities or LocationCapabilities()
+    gmail_pending = GmailPending(
+        ttl=settings.google_oauth_state_ttl_seconds, capacity=settings.gmail_pagination_max_entries
+    )
     execution_service: ChatExecutor = chat_executor or ChatExecutionService(
         settings=settings,
         oauth_service=oauth_service,
         places_service=places_service,
+        location_capabilities=locations,
     )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         logger.info("application_started")
+        restore = asyncio.create_task(oauth_service.initialize_gmail()) if oauth_service else None
         try:
             yield
         finally:
+            if restore is not None:
+                restore.cancel()
+                try:
+                    await restore
+                except asyncio.CancelledError:
+                    pass
             if oauth_service is not None:
                 await oauth_service.aclose()
             if places_client is not None:
@@ -370,6 +474,7 @@ def create_app(
     app.state.google_oauth_service = oauth_service
     app.state.places_service = places_service
     app.state.chat_executor = execution_service
+    app.state.location_capabilities = locations
     app.add_middleware(BodyLimitMiddleware)
     app.add_middleware(
         CORSMiddleware,
@@ -395,10 +500,73 @@ def create_app(
         return HealthResponse()
 
     @app.post(
+        "/api/v1/location/revoke",
+        response_model=LocationCapabilityRevokeResponse,
+        dependencies=[Depends(require_local_token)],
+    )
+    async def revoke_location(
+        request: Request, input_value: LocationCapabilityRevokeRequest
+    ) -> LocationCapabilityRevokeResponse:
+        """Forget one in-memory device location without returning coordinates."""
+
+        locations: LocationCapabilities = request.app.state.location_capabilities
+        revoked = locations.revoke(
+            input_value.location_capability_token, input_value.conversation_id
+        )
+        executor = request.app.state.chat_executor
+        if revoked and isinstance(executor, ChatExecutionService):
+            executor.forget_place_context(input_value.conversation_id)
+        return LocationCapabilityRevokeResponse(revoked=revoked)
+
+    @app.post(
+        "/api/v1/email/attachment",
+        dependencies=[Depends(require_local_token)],
+    )
+    async def download_email_attachment(
+        request: Request, input_value: EmailAttachmentDownloadRequest
+    ) -> Response:
+        """Return one explicitly selected, bounded attachment as an opaque download."""
+
+        browser_session_id = request.cookies.get(GOOGLE_OAUTH_SESSION_COOKIE)
+        download = getattr(request.app.state.chat_executor, "download_email_attachment", None)
+        if browser_session_id is None:
+            raise HTTPException(status_code=401, detail="Google session is required")
+        if not callable(download):
+            raise HTTPException(status_code=503, detail="Attachment service is unavailable")
+        try:
+            content = await download(
+                browser_session_id=browser_session_id,
+                conversation_id=input_value.conversation_id,
+                email_selection_token=input_value.email_selection_token,
+                message_id=input_value.message_id,
+                attachment_id=input_value.attachment_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except RegistryToolError as exc:
+            status = 403 if exc.code in {"SCOPE_DENIED", "RECEIPT_INVALID"} else 503
+            raise HTTPException(
+                status_code=status, detail="Attachment download was not authorized"
+            ) from None
+        except Exception:  # noqa: BLE001 - provider and OAuth details stay private
+            raise HTTPException(
+                status_code=503, detail="Attachment download is unavailable"
+            ) from None
+        return Response(
+            content=content,
+            media_type="application/octet-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": 'attachment; filename="gmail-attachment"',
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.post(
         "/api/v1/chat", response_model=ChatResponse, dependencies=[Depends(require_local_token)]
     )
     async def chat(request: Request, input_value: ChatRequest) -> ChatResponse:
-        """Run the one existing evaluated workflow, returning no private internals."""
+        """Run the authorized workflow without exposing private internals."""
 
         executor: ChatExecutor = request.app.state.chat_executor
         try:
@@ -407,7 +575,12 @@ def create_app(
                 browser_session_id=request.cookies.get(GOOGLE_OAUTH_SESSION_COOKIE),
                 conversation_id=input_value.conversation_id,
                 history=input_value.history,
-                location=input_value.location,
+                location=PlaceCoordinate(
+                    latitude=input_value.location.latitude, longitude=input_value.location.longitude
+                )
+                if input_value.location
+                else None,
+                location_capability_token=input_value.location_capability_token,
                 location_hint=input_value.location_hint,
                 selected_place_id=input_value.selected_place_id,
                 place_selection_token=input_value.place_selection_token,
@@ -656,15 +829,74 @@ def create_app(
             scope_groups=DEFAULT_SCOPE_GROUPS,
         )
         response = RedirectResponse(authorization.authorization_url, status_code=302)
-        response.set_cookie(
-            GOOGLE_OAUTH_SESSION_COOKIE,
-            browser_session_id,
-            httponly=True,
-            secure=settings.google_oauth_redirect_uri.startswith("https://"),
-            samesite="lax",
-            path=GOOGLE_OAUTH_COOKIE_PATH,
-        )
+        if not request.cookies.get(GOOGLE_OAUTH_SESSION_COOKIE):
+            response.set_cookie(
+                GOOGLE_OAUTH_SESSION_COOKIE,
+                browser_session_id,
+                httponly=True,
+                secure=settings.google_oauth_redirect_uri.startswith("https://"),
+                samesite="lax",
+                path=GOOGLE_OAUTH_COOKIE_PATH,
+            )
         return response
+
+    @app.post(
+        "/api/v1/integrations/google/gmail/pending", dependencies=[Depends(require_local_token)]
+    )
+    async def prepare_gmail_resume(request: Request, input_value: ChatRequest) -> Response:
+        if len(input_value.history) > 6:
+            raise HTTPException(400, "Too much conversation history")
+        selection = select_capabilities(input_value.message, history=input_value.history)
+        gmail_request = selection.gmail or bool(
+            input_value.selected_email_id and input_value.email_selection_token
+        )
+        if not gmail_request or selection.calendar or selection.documents or selection.places:
+            raise HTTPException(400, "Only a Gmail request can be resumed here")
+        service = configured_google_oauth_service(request)
+        session = (
+            request.cookies.get(GOOGLE_OAUTH_SESSION_COOKIE) or service.new_browser_session_id()
+        )
+        if not 32 <= len(session) <= 256:
+            raise HTTPException(400, "Invalid session")
+        key = gmail_pending.create(session, input_value)
+        response = JSONResponse({"resume_id": key}, headers={"Cache-Control": "no-store"})
+        if not request.cookies.get(GOOGLE_OAUTH_SESSION_COOKIE):
+            response.set_cookie(
+                GOOGLE_OAUTH_SESSION_COOKIE,
+                session,
+                httponly=True,
+                secure=settings.google_oauth_redirect_uri.startswith("https://"),
+                samesite="lax",
+                path=GOOGLE_OAUTH_COOKIE_PATH,
+            )
+        return response
+
+    class GmailResumeRequest(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        resume_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{43}$")]
+
+    @app.post(
+        "/api/v1/integrations/google/gmail/resume", dependencies=[Depends(require_local_token)]
+    )
+    async def resume_gmail_request(request: Request, input_value: GmailResumeRequest) -> Response:
+        session = request.cookies.get(GOOGLE_OAUTH_SESSION_COOKIE)
+        pending = gmail_pending.claim(session or "", input_value.resume_id)
+        if not isinstance(pending, ChatRequest):
+            return JSONResponse({"code": "GMAIL_RESUME_UNAVAILABLE"}, status_code=409)
+        # Claim before execution: a duplicate callback/tab cannot repeat work.
+        # chat() applies the same trusted auth gate, scope and workflow budgets.
+        if "text/event-stream" in request.headers.get("accept", ""):
+
+            async def encoded_events():
+                # FastAPI serializes yielded events for decorated endpoints;
+                # an explicitly returned streaming response needs wire bytes.
+                async with aclosing(chat_stream(request, pending)) as events:
+                    async for event in events:
+                        yield (f"event: {event.event}\ndata: {json.dumps(event.data)}\n\n").encode()
+
+            return EventSourceResponse(encoded_events())
+        result = await chat(request, pending)
+        return JSONResponse(result.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
 
     @app.get("/api/v1/integrations/google/gmail/authorize")
     async def begin_gmail_authorization(request: Request) -> Response:
@@ -685,15 +917,20 @@ def create_app(
             browser_session_id=browser_session_id,
             scope_groups=(ScopeGroup.GMAIL,),
         )
-        response = RedirectResponse(authorization.authorization_url, status_code=302)
-        response.set_cookie(
-            GOOGLE_OAUTH_SESSION_COOKIE,
+        gmail_pending.bind(
             browser_session_id,
-            httponly=True,
-            secure=settings.google_oauth_redirect_uri.startswith("https://"),
-            samesite="lax",
-            path=GOOGLE_OAUTH_COOKIE_PATH,
+            parse_qs(urlsplit(authorization.authorization_url).query)["state"][0],
         )
+        response = RedirectResponse(authorization.authorization_url, status_code=302)
+        if not request.cookies.get(GOOGLE_OAUTH_SESSION_COOKIE):
+            response.set_cookie(
+                GOOGLE_OAUTH_SESSION_COOKIE,
+                browser_session_id,
+                httponly=True,
+                secure=settings.google_oauth_redirect_uri.startswith("https://"),
+                samesite="lax",
+                path=GOOGLE_OAUTH_COOKIE_PATH,
+            )
         return response
 
     @app.get("/api/v1/integrations/google/calendar/authorize")
@@ -721,14 +958,15 @@ def create_app(
             ),
         )
         response = RedirectResponse(authorization.authorization_url, status_code=302)
-        response.set_cookie(
-            GOOGLE_OAUTH_SESSION_COOKIE,
-            browser_session_id,
-            httponly=True,
-            secure=settings.google_oauth_redirect_uri.startswith("https://"),
-            samesite="lax",
-            path=GOOGLE_OAUTH_COOKIE_PATH,
-        )
+        if not request.cookies.get(GOOGLE_OAUTH_SESSION_COOKIE):
+            response.set_cookie(
+                GOOGLE_OAUTH_SESSION_COOKIE,
+                browser_session_id,
+                httponly=True,
+                secure=settings.google_oauth_redirect_uri.startswith("https://"),
+                samesite="lax",
+                path=GOOGLE_OAUTH_COOKIE_PATH,
+            )
         return response
 
     @app.get("/api/v1/integrations/google/documents/authorize")
@@ -752,14 +990,15 @@ def create_app(
             scope_groups=(ScopeGroup.DOCUMENTS, ScopeGroup.DRIVE_METADATA),
         )
         response = RedirectResponse(authorization.authorization_url, status_code=302)
-        response.set_cookie(
-            GOOGLE_OAUTH_SESSION_COOKIE,
-            browser_session_id,
-            httponly=True,
-            secure=settings.google_oauth_redirect_uri.startswith("https://"),
-            samesite="lax",
-            path=GOOGLE_OAUTH_COOKIE_PATH,
-        )
+        if not request.cookies.get(GOOGLE_OAUTH_SESSION_COOKIE):
+            response.set_cookie(
+                GOOGLE_OAUTH_SESSION_COOKIE,
+                browser_session_id,
+                httponly=True,
+                secure=settings.google_oauth_redirect_uri.startswith("https://"),
+                samesite="lax",
+                path=GOOGLE_OAUTH_COOKIE_PATH,
+            )
         return response
 
     @app.get("/api/v1/integrations/google/callback", response_model=OAuthCallbackResult)
@@ -805,6 +1044,12 @@ def create_app(
                 code=code,
                 authorization_error=error,
             )
+            gmail_pending.complete(
+                browser_session_id,
+                state,
+                result.status.value == "connected"
+                and ScopeGroup.GMAIL in result.granted_scope_groups,
+            )
             if result.status.value == "denied":
                 return failure_response(OAUTH_ACCESS_DENIED, status_code=403, status="denied")
             if result.status.value == "partial_consent":
@@ -825,14 +1070,27 @@ def create_app(
             # Interactive authorization returns to the local interface with a
             # fixed safe status only. API clients retain the typed response.
             if is_browser:
-                return RedirectResponse(
+                response = RedirectResponse(
                     f"{settings.frontend_origin}/?google_authorization={result.status.value}",
                     status_code=303,
                     headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
                 )
+            if (
+                ScopeGroup.GMAIL in result.requested_scope_groups
+                and service.gmail_persistence_enabled
+            ):
+                response.set_cookie(
+                    GOOGLE_OAUTH_SESSION_COOKIE,
+                    browser_session_id,
+                    httponly=True,
+                    secure=settings.google_oauth_redirect_uri.startswith("https://"),
+                    samesite="lax",
+                    path=GOOGLE_OAUTH_COOKIE_PATH,
+                    max_age=GMAIL_COOKIE_MAX_AGE,
+                )
             response.headers["Cache-Control"] = "no-store"
             response.headers["Referrer-Policy"] = "no-referrer"
-            return result
+            return response if is_browser else result
         except OAuthOperationError as exc:
             # Never pass provider error descriptions, authorization codes,
             # states, or token responses across the HTTP boundary.
@@ -843,6 +1101,28 @@ def create_app(
             raise
         except Exception:  # noqa: BLE001 - never expose provider or callback internals
             return failure_response(OAUTH_CALLBACK_FAILED, status_code=500)
+
+    @app.post(
+        "/api/v1/integrations/google/gmail/disconnect", dependencies=[Depends(require_local_token)]
+    )
+    async def disconnect_gmail(request: Request) -> Response:
+        if request.headers.get("origin") != settings.frontend_origin:
+            raise HTTPException(403, "Forbidden")
+        session = request.cookies.get(GOOGLE_OAUTH_SESSION_COOKIE)
+        if session is None:
+            return JSONResponse({"code": "GMAIL_SESSION_REQUIRED"}, status_code=401)
+        service = configured_google_oauth_service(request)
+        gmail_pending.clear_session(session)
+        try:
+            await service.disconnect_gmail(browser_session_id=session)
+        except OAuthOperationError as exc:
+            code = (
+                "GMAIL_ACCOUNT_SESSION_MISMATCH"
+                if exc.code == "gmail_account_session_mismatch"
+                else "GMAIL_STORAGE_UNAVAILABLE"
+            )
+            return JSONResponse({"code": code}, status_code=exc.status_code)
+        return JSONResponse({"status": "disconnected"}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/v1/integrations/google/disconnect", response_model=DisconnectResult)
     async def disconnect_google(request: Request, response: Response) -> DisconnectResult:
@@ -860,6 +1140,7 @@ def create_app(
                 revocation_failures=0,
             )
         result = await service.disconnect(browser_session_id=browser_session_id)
+        gmail_pending.clear_session(browser_session_id)
         response.delete_cookie(GOOGLE_OAUTH_SESSION_COOKIE, path=GOOGLE_OAUTH_COOKIE_PATH)
         return result
 

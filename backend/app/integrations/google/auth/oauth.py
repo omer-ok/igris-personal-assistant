@@ -1,8 +1,7 @@
 """Google's OAuth 2.0 web-server flow, isolated from agent execution.
 
-The service stores only process-memory credentials and deliberately exposes
-safe status objects to HTTP callers.  It has no Google product client, MCP
-tool, database, persistent token storage, or model-facing API.
+Access tokens stay in memory. Production Gmail refresh credentials use an
+injected native Keychain store; other integrations retain their memory store.
 """
 
 import asyncio
@@ -17,9 +16,16 @@ from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, SecretStr
 
 from app.config import Settings
+from app.integrations.google.auth.keychain_store import (
+    CredentialStorageError,
+    GmailCredentialStore,
+    MacOSKeychainStore,
+    SavedGmailCredential,
+    session_owner,
+)
 from app.integrations.google.auth.scopes import (
     KNOWN_SCOPES,
     ScopeGroup,
@@ -90,6 +96,7 @@ class _AuthorizationState:
     code_verifier: str
     expires_at: datetime
     token_generation: int
+    gmail_generation: int = 0
 
 
 class AuthorizationStateStore(Protocol):
@@ -99,7 +106,9 @@ class AuthorizationStateStore(Protocol):
         self, *, browser_session_id: str, state: str, now: datetime
     ) -> _AuthorizationState | None: ...
 
-    async def clear_session(self, browser_session_id: str) -> None: ...
+    async def clear_session(
+        self, browser_session_id: str, *, scope_group: ScopeGroup | None = None
+    ) -> None: ...
 
 
 class InMemoryAuthorizationStateStore:
@@ -139,14 +148,18 @@ class InMemoryAuthorizationStateStore:
                 raise OAuthOperationError("authorization_state_expired")
             return record
 
-    async def clear_session(self, browser_session_id: str) -> None:
+    async def clear_session(
+        self, browser_session_id: str, *, scope_group: ScopeGroup | None = None
+    ) -> None:
         async with self._lock:
             for state, record in tuple(self._states.items()):
-                if secrets.compare_digest(record.browser_session_id, browser_session_id):
+                if secrets.compare_digest(record.browser_session_id, browser_session_id) and (
+                    scope_group is None or scope_group in record.requested_groups
+                ):
                     del self._states[state]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class _TokenResponse:
     access_token: str
     refresh_token: str | None
@@ -169,6 +182,7 @@ class GoogleOAuthService:
         state_store: AuthorizationStateStore | None = None,
         clock: Clock = system_utc_clock,
         http_client: httpx.AsyncClient | None = None,
+        gmail_store: GmailCredentialStore | None = None,
     ) -> None:
         if not client_id.strip() or not client_secret.strip():
             raise ValueError("Google OAuth client configuration is required")
@@ -188,6 +202,11 @@ class GoogleOAuthService:
         self._owns_http_client = http_client is None
         self._refresh_locks: dict[str, asyncio.Lock] = {}
         self._refresh_locks_guard = asyncio.Lock()
+        self._gmail_store = gmail_store
+        self._gmail_lock = asyncio.Lock()
+        self._gmail_generation = 0
+        self._gmail_cached: tuple[str, _TokenResponse] | None = None
+        self.gmail_storage_status = "not_initialized" if gmail_store else "memory_only"
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "GoogleOAuthService":
@@ -201,11 +220,170 @@ class GoogleOAuthService:
             redirect_uri=settings.google_oauth_redirect_uri,
             state_ttl_seconds=settings.google_oauth_state_ttl_seconds,
             http_timeout_seconds=settings.google_oauth_http_timeout_seconds,
+            gmail_store=MacOSKeychainStore(client_id=settings.google_oauth_client_id),
         )
 
     async def aclose(self) -> None:
         if self._owns_http_client:
             await self._http_client.aclose()
+
+    @property
+    def gmail_persistence_enabled(self) -> bool:
+        return self._gmail_store is not None
+
+    async def initialize_gmail(self) -> None:
+        """Startup restoration never prevents other integrations from starting."""
+        if self._gmail_store is None:
+            return
+        try:
+            await self._persistent_gmail_access(None)
+        except OAuthOperationError as exc:
+            self.gmail_storage_status = exc.code
+
+    async def _saved_gmail(self) -> SavedGmailCredential | None:
+        assert self._gmail_store is not None
+        try:
+            return await self._gmail_store.get_credentials()
+        except CredentialStorageError as exc:
+            self._gmail_cached = None
+            raise OAuthOperationError(exc.code, status_code=503) from None
+
+    async def _save_gmail(self, saved: SavedGmailCredential, previous: str | None) -> None:
+        assert self._gmail_store is not None
+        try:
+            await self._gmail_store.save_credentials(saved, expected_revision=previous)
+        except CredentialStorageError as exc:
+            self._gmail_cached = None
+            raise OAuthOperationError(exc.code, status_code=503) from None
+
+    async def _delete_gmail(self, saved: SavedGmailCredential) -> None:
+        assert self._gmail_store is not None
+        self._gmail_cached = None
+        try:
+            await self._gmail_store.delete_credentials(
+                account=saved.account, expected_revision=saved.revision
+            )
+        except CredentialStorageError as exc:
+            raise OAuthOperationError(exc.code, status_code=503) from None
+
+    async def _persistent_gmail_access(self, session: str | None) -> str:
+        async with self._gmail_lock:
+            saved = await self._saved_gmail()
+            if saved is None or (session is not None and saved.owner != session_owner(session)):
+                raise OAuthOperationError("reauthorization_required", status_code=401)
+            gmail_scopes = scopes_for_groups((ScopeGroup.GMAIL,))
+            if not gmail_scopes <= saved.scopes or not saved.scopes <= KNOWN_SCOPES:
+                raise OAuthOperationError("reauthorization_required", status_code=401)
+            cached = self._gmail_cached
+            if (
+                cached
+                and cached[0] == saved.revision
+                and cached[1].expires_at > self._now() + timedelta(seconds=_REFRESH_EARLY_SECONDS)
+            ):
+                return cached[1].access_token
+            try:
+                token = await self._refresh_token(
+                    saved.refresh_token.get_secret_value(), saved.scopes
+                )
+            except OAuthOperationError as exc:
+                if exc.code == "invalid_grant":
+                    await self._delete_gmail(saved)
+                    raise OAuthOperationError("reauthorization_required", status_code=401) from None
+                raise
+            if not gmail_scopes <= token.granted_scopes:
+                await self._delete_gmail(saved)
+                raise OAuthOperationError("reauthorization_required", status_code=401)
+            account = await self._gmail_account(token.access_token)
+            if account is None:
+                raise OAuthOperationError("oauth_network_failure", status_code=503)
+            if account != saved.account:
+                self._gmail_cached = None
+                raise OAuthOperationError("gmail_identity_mismatch", status_code=401)
+            replacement = SavedGmailCredential(
+                account=account,
+                owner=saved.owner,
+                refresh_token=SecretStr(
+                    token.refresh_token or saved.refresh_token.get_secret_value()
+                ),
+                scopes=token.granted_scopes,
+            )
+            await self._save_gmail(replacement, saved.revision)
+            self._gmail_cached = (replacement.revision, token)
+            self.gmail_storage_status = "connected"
+            return token.access_token
+
+    async def _persist_gmail_callback(
+        self, session: str, token: _TokenResponse, generation: int
+    ) -> None:
+        async with self._gmail_lock:
+            if generation != self._gmail_generation:
+                raise OAuthOperationError("authorization_no_longer_valid")
+            saved = await self._saved_gmail()
+            if saved and saved.owner != session_owner(session):
+                raise OAuthOperationError("gmail_account_session_mismatch", status_code=409)
+            account = await self._gmail_account(token.access_token)
+            if account is None:
+                raise OAuthOperationError("gmail_identity_unavailable", status_code=503)
+            refresh = token.refresh_token
+            if (
+                not refresh
+                and saved
+                and saved.account == account
+                and token.granted_scopes <= saved.scopes
+            ):
+                # A matching stored mailbox alone does not prove its old
+                # refresh token is still valid. Verify before claiming durable
+                # reconnection when Google omitted a replacement.
+                try:
+                    checked = await self._refresh_token(
+                        saved.refresh_token.get_secret_value(), saved.scopes
+                    )
+                except OAuthOperationError as exc:
+                    if exc.code == "invalid_grant":
+                        await self._delete_gmail(saved)
+                        raise OAuthOperationError(
+                            "gmail_refresh_token_missing", status_code=401
+                        ) from None
+                    raise
+                if not token.granted_scopes <= checked.granted_scopes:
+                    raise OAuthOperationError("gmail_refresh_token_missing", status_code=401)
+                if await self._gmail_account(checked.access_token) != account:
+                    raise OAuthOperationError("gmail_identity_unavailable", status_code=503)
+                refresh = checked.refresh_token or saved.refresh_token.get_secret_value()
+            if not refresh:
+                raise OAuthOperationError("gmail_refresh_token_missing", status_code=401)
+            replacement = SavedGmailCredential(
+                account=account,
+                owner=session_owner(session),
+                refresh_token=SecretStr(refresh),
+                scopes=token.granted_scopes,
+            )
+            await self._save_gmail(replacement, saved.revision if saved else None)
+            self._gmail_cached = (replacement.revision, token)
+            self.gmail_storage_status = "connected"
+
+    async def disconnect_gmail(self, *, browser_session_id: str) -> DisconnectResult:
+        """Delete only the verified local Gmail profile; leave other products alone."""
+        _validate_browser_session_id(browser_session_id)
+        if self._gmail_store is None:
+            raise OAuthOperationError("gmail_storage_unavailable", status_code=503)
+        async with self._gmail_lock:
+            saved = await self._saved_gmail()
+            if saved and saved.owner != session_owner(browser_session_id):
+                raise OAuthOperationError("gmail_account_session_mismatch", status_code=403)
+            self._gmail_generation += 1
+            self._gmail_cached = None
+            await self._state_store.clear_session(browser_session_id, scope_group=ScopeGroup.GMAIL)
+            if saved:
+                await self._delete_gmail(saved)
+            self.gmail_storage_status = "disconnected"
+            # Do not revoke the combined Google grant: that could also revoke
+            # Calendar/Docs consent. Local Gmail removal is complete here.
+            return DisconnectResult(
+                credentials_cleared=int(saved is not None),
+                revocation_attempts=0,
+                revocation_failures=0,
+            )
 
     @staticmethod
     def new_browser_session_id() -> str:
@@ -233,6 +411,7 @@ class GoogleOAuthService:
                 code_verifier=verifier,
                 expires_at=now + self._state_ttl,
                 token_generation=generation,
+                gmail_generation=self._gmail_generation,
             )
         )
         query = urlencode(
@@ -246,6 +425,11 @@ class GoogleOAuthService:
                 "include_granted_scopes": "true",
                 "code_challenge": code_challenge,
                 "code_challenge_method": "S256",
+                **(
+                    {"prompt": "consent"}
+                    if self._gmail_store is not None and ScopeGroup.GMAIL in groups
+                    else {}
+                ),
             }
         )
         return AuthorizationRequest(authorization_url=f"{GOOGLE_AUTHORIZATION_URL}?{query}")
@@ -290,11 +474,29 @@ class GoogleOAuthService:
             raise OAuthOperationError("invalid_authorization_callback")
 
         token = await self._exchange_code(code=code, code_verifier=record.code_verifier)
+        if self._gmail_store is not None and ScopeGroup.GMAIL in record.requested_groups:
+            if scopes_for_groups((ScopeGroup.GMAIL,)) <= token.granted_scopes:
+                await self._persist_gmail_callback(
+                    browser_session_id, token, record.gmail_generation
+                )
+            granted_groups = fully_granted_groups(token.granted_scopes)
+            missing_groups = record.requested_groups - granted_groups
+            return OAuthCallbackResult(
+                status=OAuthCallbackStatus.CONNECTED
+                if not missing_groups
+                else OAuthCallbackStatus.PARTIAL_CONSENT,
+                requested_scope_groups=requested_groups,
+                granted_scope_groups=_sorted_groups(granted_groups),
+                missing_scope_groups=_sorted_groups(missing_groups),
+            )
+        refresh_token = token.refresh_token
+        if refresh_token is None and ScopeGroup.GMAIL in record.requested_groups:
+            refresh_token = await self._preserved_gmail_refresh_token(browser_session_id, token)
         credential = OAuthCredential(
             credential_id=secrets.token_urlsafe(24),
             browser_session_id=browser_session_id,
             access_token=token.access_token,
-            refresh_token=token.refresh_token,
+            refresh_token=refresh_token,
             granted_scopes=token.granted_scopes,
             expires_at=token.expires_at,
             generation=record.token_generation,
@@ -316,6 +518,65 @@ class GoogleOAuthService:
             missing_scope_groups=_sorted_groups(missing_groups),
         )
 
+    async def _preserved_gmail_refresh_token(
+        self, session: str, token: _TokenResponse
+    ) -> str | None:
+        """Reuse only a grant proven to cover this mailbox and actual new scopes."""
+        gmail_scopes = scopes_for_groups((ScopeGroup.GMAIL,))
+        if not gmail_scopes <= token.granted_scopes:
+            return None
+        previous = await self._token_store.find_for_scopes(session, token.granted_scopes)
+        if previous is None or not previous.refresh_token:
+            return None
+        try:
+            previous_access = await self.get_access_token(
+                browser_session_id=session,
+                required_scope_groups=fully_granted_groups(token.granted_scopes),
+            )
+            old_account = await self._gmail_account(previous_access)
+            new_account = await self._gmail_account(token.access_token)
+            if old_account is None or old_account != new_account:
+                return None
+            current = await self._token_store.get(previous.credential_id)
+            return (
+                current.refresh_token
+                if current is not None and token.granted_scopes <= current.granted_scopes
+                else None
+            )
+        except OAuthOperationError:
+            # Retain the new access grant; a temporary identity-check failure
+            # must not combine unverified accounts or discard the old token.
+            return None
+
+    async def _gmail_account(self, access_token: str) -> str | None:
+        try:
+            async with asyncio.timeout(self._http_timeout_seconds):
+                async with self._http_client.stream(
+                    "GET",
+                    "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Accept": "application/json",
+                    },
+                    params={"fields": "emailAddress"},
+                ) as response:
+                    if response.status_code != 200:
+                        return None
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        body.extend(chunk)
+                        if len(body) > 4096:
+                            return None
+            import json
+
+            payload = json.loads(body)
+            address = payload.get("emailAddress") if isinstance(payload, dict) else None
+            if not isinstance(address, str) or not 3 <= len(address) <= 320 or "@" not in address:
+                return None
+            return address.casefold()
+        except (TimeoutError, httpx.HTTPError, ValueError):
+            return None
+
     async def get_access_token(
         self,
         *,
@@ -330,6 +591,13 @@ class GoogleOAuthService:
 
         _validate_browser_session_id(browser_session_id)
         required_scopes = scopes_for_groups(required_scope_groups)
+        gmail_scopes = scopes_for_groups((ScopeGroup.GMAIL,))
+        if self._gmail_store is not None and gmail_scopes <= required_scopes:
+            if required_scopes != gmail_scopes:
+                # Gmail must never bypass durable ownership checks through a
+                # combined in-memory grant belonging to another integration.
+                raise OAuthOperationError("reauthorization_required", status_code=401)
+            return await self._persistent_gmail_access(browser_session_id)
         credential = await self._token_store.find_for_scopes(browser_session_id, required_scopes)
         if credential is None:
             raise OAuthOperationError("reauthorization_required", status_code=401)
@@ -388,8 +656,17 @@ class GoogleOAuthService:
         """
 
         _validate_browser_session_id(browser_session_id)
+        groups = tuple(required_scope_groups)
+        if self._gmail_store is not None and groups == (ScopeGroup.GMAIL,):
+            async with self._gmail_lock:
+                saved = await self._saved_gmail()
+                if saved and saved.owner == session_owner(browser_session_id):
+                    # A rejected access token is not proof the refresh grant
+                    # was revoked. The next preflight attempts a refresh.
+                    self._gmail_cached = None
+            return
         credential = await self._token_store.find_for_scopes(
-            browser_session_id, scopes_for_groups(required_scope_groups)
+            browser_session_id, scopes_for_groups(groups)
         )
         if credential is not None:
             await self._token_store.remove(credential.credential_id)
@@ -398,6 +675,10 @@ class GoogleOAuthService:
         """Invalidate local credentials first, then make best-effort revocations."""
 
         _validate_browser_session_id(browser_session_id)
+        persistent_cleared = 0
+        if self._gmail_store is not None:
+            result = await self.disconnect_gmail(browser_session_id=browser_session_id)
+            persistent_cleared = result.credentials_cleared
         credentials = await self._token_store.clear_session(browser_session_id)
         await self._state_store.clear_session(browser_session_id)
         tokens = {credential.refresh_token or credential.access_token for credential in credentials}
@@ -410,7 +691,7 @@ class GoogleOAuthService:
                 # property promised to a disconnecting user.
                 failures += 1
         return DisconnectResult(
-            credentials_cleared=len(credentials),
+            credentials_cleared=len(credentials) + persistent_cleared,
             revocation_attempts=len(tokens),
             revocation_failures=failures,
         )

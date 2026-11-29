@@ -1,24 +1,14 @@
-"""Evaluate one explicit attachment download without exposing bytes to an LLM."""
+"""Authorize one explicit attachment download without exposing bytes to a model."""
 
 import hashlib
-import json
 from collections.abc import Callable
 from datetime import datetime
 from uuid import uuid4
 
-from app.contracts import (
-    AgentTaskRequest,
-    EvaluationOutcome,
-    EvidenceReference,
-    SpecialistTaskInput,
-    SpecialistTaskReport,
-    TaskStatus,
-)
+from app.contracts import EvidenceReference, ToolExecutionStatus
 from app.email_workspace import EmailSelections
-from app.evaluator.core import ApprovedScope, ApprovedStep, EvaluationInput, Evaluator
 from app.integrations.google.gmail.schemas import GmailAttachmentInput
 from app.integrations.google.gmail.service import GmailService, GmailServiceError
-from app.personal.core import PersonalResult
 from app.personal.gmail import GMAIL_READ_PERMISSION
 from app.personal.registry import (
     PersonalToolOutput,
@@ -46,7 +36,7 @@ async def download_selected_attachment(
     clock: Callable[[], datetime],
     timezone: str,
 ) -> bytes:
-    """Fetch only an observed attachment and release bytes after evaluator acceptance.
+    """Fetch only an observed attachment after exact authorization and receipt checks.
 
     The selected message's prior accepted receipt created the capability.
     The explicit browser action approves one typed read. Binary data stays in
@@ -54,21 +44,14 @@ async def download_selected_attachment(
     """
 
     def allowed() -> bool:
-        return selections.permits_attachment(
+        return service.is_bound_to_session(session) and selections.permits_attachment(
             token, session, conversation, request.message_id, request.attachment_id
         )
 
     if not allowed():
         raise RegistryToolError("SCOPE_DENIED")
-    parent_id, child_id = uuid4().hex, uuid4().hex
+    child_id = uuid4().hex
     access = TrustedAccessContext(permissions=(GMAIL_READ_PERMISSION,))
-    parent = build_runtime_context(
-        task_id=parent_id,
-        conversation_id=conversation,
-        timezone=timezone,
-        clock=clock,
-        trusted_access=access,
-    )
     child = build_runtime_context(
         task_id=child_id,
         conversation_id=conversation,
@@ -77,26 +60,6 @@ async def download_selected_attachment(
         trusted_access=access,
     )
     objective = "Download the selected authorized Gmail attachment"
-    expected = "The authorized attachment bytes"
-    task = SpecialistTaskInput(
-        task_id=child_id,
-        objective=objective,
-        instructions=objective,
-        expected_output=expected,
-        context=child,
-    )
-    scope = ApprovedScope(
-        parent_task_id=parent_id,
-        conversation_id=conversation,
-        original_objective=objective,
-        plan_objective=objective,
-        steps=(
-            ApprovedStep(objective=objective, instructions=objective, expected_output=expected),
-        ),
-        selected_step=0,
-        specialist_task_id=child_id,
-        permissions=(GMAIL_READ_PERMISSION,),
-    )
     evidence = EvidenceReference(
         source_type="gmail_attachment",
         source_id=request.attachment_id,
@@ -130,51 +93,32 @@ async def download_selected_attachment(
 
     bound = registry.bind(child, clock, budget=ToolCallBudget(1), tool_input_authorizer=authorize)
     await bound.tools[0].ainvoke(request.model_dump())
+    if len(bound.receipts) != 1 or len(observed) != 1 or not allowed():
+        raise RegistryToolError("RECEIPT_INVALID")
     receipt = bound.receipts[0]
-    report = SpecialistTaskReport[PersonalResult](
-        task_id=child_id,
-        agent_name="personal",
-        status=TaskStatus.COMPLETED,
-        summary="Authorized attachment retrieved",
-        result=PersonalResult(fields=(), model_summary="Attachment retrieved"),
-        evidence=(evidence,),
-        tool_metadata=(receipt.metadata,),
-        proposed_actions=(),
-        approval_required=False,
-        warnings=(),
-        errors=(),
-    )
-
-    async def verify_scope(_data, candidate):
-        return allowed() and candidate.input_json == request.model_dump_json()
-
-    async def verify_evidence(candidate, reference):
-        payload = json.loads(candidate.output_json or "{}")
-        return (
-            reference == evidence
-            and len(observed) == 1
-            and payload.get("sha256") == hashlib.sha256(observed[0]).hexdigest()
-            and payload.get("size") == len(observed[0])
-        )
-
-    async def verify_completion(data):
-        return len(observed) == 1 and len(data.receipts) == 1
-
-    result = await Evaluator(
-        evidence_verifier=verify_evidence,
-        completion_verifier=verify_completion,
-        tool_scope_verifier=verify_scope,
-    ).evaluate_agent_task(
-        EvaluationInput(
-            request=AgentTaskRequest(conversation_id=conversation, objective=objective),
-            parent_context=parent,
-            scope=scope,
-            task=task,
-            report=report,
-            receipts=bound.receipts,
-            registered_tools=registry.manifest,
-        )
-    )
-    if result.result.outcome != EvaluationOutcome.ACCEPTED or not allowed():
-        raise RegistryToolError("EVALUATION_FAILED")
+    authorization = receipt.authorization
+    try:
+        digest = AttachmentDigest.model_validate_json(receipt.output_json or "")
+    except ValueError:
+        raise RegistryToolError("RECEIPT_INVALID") from None
+    if (
+        receipt.task_id != child_id
+        or receipt.conversation_id != conversation
+        or receipt.metadata.tool_name != spec.name
+        or receipt.metadata.status != ToolExecutionStatus.SUCCEEDED
+        or receipt.required_permission != GMAIL_READ_PERMISSION
+        or receipt.input_json != request.model_dump_json()
+        or authorization is None
+        or not authorization.authorized
+        or authorization.task_id != child_id
+        or authorization.conversation_id != conversation
+        or authorization.tool_name != spec.name
+        or authorization.required_permission != GMAIL_READ_PERMISSION
+        or authorization.input_sha256 != hashlib.sha256(receipt.input_json.encode()).hexdigest()
+        or receipt.evidence != (evidence,)
+        or digest.evidence != receipt.evidence
+        or digest.sha256 != hashlib.sha256(observed[0]).hexdigest()
+        or digest.size != len(observed[0])
+    ):
+        raise RegistryToolError("RECEIPT_INVALID")
     return observed[0]

@@ -125,6 +125,16 @@ def _safe_tool_error(result: object) -> str:
     if isinstance(content, list):
         for item in content:
             text = getattr(item, "text", None)
-            if isinstance(text, str) and text.strip() in _SAFE_TOOL_ERRORS:
-                return text.strip()
+            if isinstance(text, str):
+                candidate = text.strip()
+                for name in (
+                    "search_places",
+                    "nearby_places",
+                    "get_place_details",
+                    "get_place_hours",
+                    "get_place_photos",
+                ):
+                    candidate = candidate.removeprefix(f"Error executing tool {name}: ")
+                if candidate in _SAFE_TOOL_ERRORS:
+                    return candidate
     return "PLACES_TOOL_FAILED"

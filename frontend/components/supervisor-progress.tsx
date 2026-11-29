@@ -26,7 +26,6 @@ export function SupervisorProgress({ progress }: Props) {
                 <strong>{todo.description}</strong>
                 <p>
                   {todo.specialist ? `${todo.specialist} specialist` : "Supervisor step"}
-                  {todo.evaluationLabel ? ` · Evaluation: ${todo.evaluationLabel}` : ""}
                 </p>
                 {todo.blocker && <p className="todo-blocker" role="status">{todo.blocker.message}</p>}
               </div>

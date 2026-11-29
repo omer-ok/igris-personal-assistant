@@ -1,13 +1,15 @@
 """Live ASGI streaming and cancellation without providers or model calls."""
 
 import asyncio
+import json
 from datetime import UTC, datetime
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
 
-from app.activity import activity_sink, activity_task, emit_workflow_event
-from app.agent_runtime import ChatExecution
+from app.activity import ActivityEvent, activity_sink, activity_task, emit_workflow_event
+from app.agent_runtime import ChatExecution, ChatExecutionService
 from app.config import Settings
 from app.contracts import Contract, TaskStatus
 from app.main import create_app
@@ -25,6 +27,86 @@ from app.runtime import (
 )
 
 TOKEN = "test-only-token-0123456789abcdef"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_places", [False, True])
+@pytest.mark.parametrize("greeting", ["hi their?", "Hey there!", "Hello, Igris!"])
+async def test_greeting_after_history_has_no_workflow_or_provider_calls(greeting, prior_places):
+    def no_model():
+        raise AssertionError("A greeting must not initialize a model or specialist")
+
+    settings = Settings(_env_file=None, local_api_token=TOKEN)
+    executor = ChatExecutionService(
+        settings=settings,
+        oauth_service=None,
+        places_service=None,
+        supervisor_settings_factory=no_model,
+        specialist_settings_factory=no_model,
+    )
+    app = create_app(settings, chat_executor=executor)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        headers = {"Authorization": f"Bearer {TOKEN}"}
+        first = await client.post("/api/v1/chat", json={"message": "Hi"}, headers=headers)
+        assert first.status_code == 200
+        welcome = first.json()
+        history = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": welcome["message"]},
+        ]
+        if prior_places:
+            history += [
+                {"role": "user", "content": "Find restaurants nearby"},
+                {"role": "assistant", "content": "The Places search failed. Please retry."},
+            ]
+        response = await client.post(
+            "/api/v1/chat/stream",
+            json={
+                "message": greeting,
+                "history": history,
+                "conversation_id": welcome["conversation_id"],
+            },
+            headers=headers,
+        )
+    assert response.status_code == 200
+    assert "event: activity" not in response.text
+    results = [
+        json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")
+    ]
+    assert len(results) == 1
+    result = results[0]
+    assert result["status"] == "completed"
+    assert result["error"] is None
+    assert not result["tools"]
+    assert not result["progress"]
+    assert result["location_request"] is None
+    assert result["places"] is None
+    assert "Hi" in result["message"]
+
+
+@pytest.mark.parametrize(
+    ("stage", "index", "count"),
+    [
+        ("specialist", 1, None),
+        ("specialist", None, 1),
+        ("specialist", 0, 1),
+        ("specialist", 2, 1),
+        ("specialist", 1, 21),
+        ("specialist", True, 2),
+        ("tool", 1, 2),
+    ],
+)
+def test_activity_rejects_invalid_or_misleading_step_counts(stage, index, count):
+    with pytest.raises(ValidationError):
+        ActivityEvent(
+            task_id="task1",
+            event_id="event1",
+            stage=stage,
+            status="started",
+            timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+            step_index=index,
+            step_count=count,
+        )
 
 
 class ControlledExecutor:
@@ -246,8 +328,8 @@ async def test_tool_events_only_start_after_authorization_and_hide_input():
 
 @pytest.mark.asyncio
 async def test_authorized_workflow_emits_only_observed_stages_before_finalization():
+    from test_authorized_resilience import Lookup, context
     from test_authorized_workflow import supervisor_for
-    from test_evaluator_workflow import Lookup, context
 
     from app.contracts import AgentTaskRequest, EvidenceReference
 

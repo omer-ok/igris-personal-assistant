@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 from langchain_core.messages import AIMessage
-from test_evaluator_workflow import (
+from test_authorized_resilience import (
     NOW,
     READ,
     FakeModel,
@@ -138,7 +138,7 @@ async def test_plan_denial_prevents_specialist_dispatch():
 
 
 @pytest.mark.asyncio
-async def test_repeated_read_receipts_are_preserved_without_an_evaluator():
+async def test_repeated_read_receipts_are_preserved_without_a_revision_gate():
     model = FakeModel(
         responses=[
             call("fixture_lookup", {"key": "alpha"}, "first"),

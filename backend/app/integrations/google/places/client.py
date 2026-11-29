@@ -43,7 +43,7 @@ SEARCH_FIELD_MASK = (
 )
 DETAILS_FIELD_MASK = (
     "id,displayName,formattedAddress,location,primaryType,types,rating,userRatingCount,"
-    "googleMapsUri,businessStatus,regularOpeningHours,currentOpeningHours,timeZone,photos,attributions"
+    "googleMapsUri,businessStatus,regularOpeningHours,currentOpeningHours,timeZone,photos,attributions,nationalPhoneNumber,websiteUri"
 )
 MAP_DETAILS_FIELD_MASK = (
     "id,displayName,formattedAddress,location,primaryType,rating,userRatingCount,"
@@ -126,6 +126,10 @@ class PlacesApiClient:
             "textQuery": request.query,
             "maxResultCount": request.max_results,
         }
+        if request.open_now:
+            body["openNow"] = True
+        if request.rank_preference is not None:
+            body["rankPreference"] = request.rank_preference
         if request.location_bias is not None:
             body["locationBias"] = _circle(request.location_bias)
         if request.location_restriction is not None:
@@ -138,7 +142,11 @@ class PlacesApiClient:
             "POST", "/places:searchText", body=body, field_mask=SEARCH_FIELD_MASK
         )
         return self._search_response(
-            payload, mode=PlaceSearchMode.TEXT, query=request.query, limit=request.max_results
+            payload,
+            mode=PlaceSearchMode.TEXT,
+            query=request.query,
+            limit=request.max_results,
+            exclude_place_ids=request.exclude_place_ids,
         )
 
     async def search_nearby(self, request: PlaceNearbySearchInput) -> PlaceSearchResponse:
@@ -159,7 +167,11 @@ class PlacesApiClient:
             "POST", "/places:searchNearby", body=body, field_mask=SEARCH_FIELD_MASK
         )
         return self._search_response(
-            payload, mode=PlaceSearchMode.NEARBY, query=None, limit=request.max_results
+            payload,
+            mode=PlaceSearchMode.NEARBY,
+            query=None,
+            limit=request.max_results,
+            exclude_place_ids=request.exclude_place_ids,
         )
 
     async def get_details(self, request: PlaceDetailsInput) -> PlaceDetailsResponse:
@@ -218,12 +230,22 @@ class PlacesApiClient:
             raise PlacesApiError("PLACES_MALFORMED_RESPONSE") from None
 
     def _search_response(
-        self, payload: dict[str, Any], *, mode: PlaceSearchMode, query: str | None, limit: int
+        self,
+        payload: dict[str, Any],
+        *,
+        mode: PlaceSearchMode,
+        query: str | None,
+        limit: int,
+        exclude_place_ids: tuple[str, ...] = (),
     ) -> PlaceSearchResponse:
         raw_places = payload.get("places", [])
         if not isinstance(raw_places, list) or len(raw_places) > limit:
             raise PlacesApiError("PLACES_MALFORMED_RESPONSE")
-        places = tuple(_parse_place(item) for item in raw_places)
+        places = tuple(
+            place
+            for item in raw_places
+            if (place := _parse_place(item)).place_id not in exclude_place_ids
+        )
         # Preserve real results that fit within the tool/receipt budget. Google
         # photo attribution can make an otherwise modest result page exceed it.
         # Report the omitted tail explicitly instead of failing the whole search.
@@ -391,6 +413,8 @@ def _parse_place(raw: object) -> Place:
             user_rating_count=_optional_count(raw.get("userRatingCount")),
             google_maps_uri=maps_uri if isinstance(maps_uri, str) else None,
             business_status=_text(raw.get("businessStatus"), _MAX_TEXT_CHARS),
+            phone_number=_text(raw.get("nationalPhoneNumber"), 100),
+            website_uri=raw.get("websiteUri") if isinstance(raw.get("websiteUri"), str) else None,
             regular_opening_hours=_hours(raw.get("regularOpeningHours")),
             current_opening_hours=_hours(raw.get("currentOpeningHours")),
             time_zone=raw.get("timeZone") if isinstance(raw.get("timeZone"), str) else None,

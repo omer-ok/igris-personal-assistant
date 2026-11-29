@@ -1,0 +1,81 @@
+{
+  "plan_id": "fixture-plan",
+  "status": "completed",
+  "tracking_enabled": true,
+  "todos": [
+    {
+      "todo_id": "todo-1",
+      "description": "lookup alpha",
+      "status": "completed",
+      "execution_task_id": "fixture-task-1"
+    },
+    {
+      "todo_id": "todo-2",
+      "description": "lookup alpha",
+      "status": "completed",
+      "execution_task_id": "fixture-task-2"
+    }
+  ],
+  "events": [
+    {
+      "event": "plan_created"
+    },
+    {
+      "event": "todo_created",
+      "todo_id": "todo-1"
+    },
+    {
+      "event": "todo_created",
+      "todo_id": "todo-2"
+    },
+    {
+      "event": "plan_submitted_for_approval"
+    },
+    {
+      "event": "plan_approved"
+    },
+    {
+      "event": "todo_started",
+      "todo_id": "todo-1",
+      "specialist_task_id": "fixture-task-1"
+    },
+    {
+      "event": "specialist_started",
+      "todo_id": "todo-1",
+      "specialist_task_id": "fixture-task-1"
+    },
+    {
+      "event": "specialist_completed",
+      "todo_id": "todo-1",
+      "specialist_task_id": "fixture-task-1"
+    },
+    {
+      "event": "todo_completed",
+      "todo_id": "todo-1",
+      "specialist_task_id": "fixture-task-1"
+    },
+    {
+      "event": "todo_started",
+      "todo_id": "todo-2",
+      "specialist_task_id": "fixture-task-2"
+    },
+    {
+      "event": "specialist_started",
+      "todo_id": "todo-2",
+      "specialist_task_id": "fixture-task-2"
+    },
+    {
+      "event": "specialist_completed",
+      "todo_id": "todo-2",
+      "specialist_task_id": "fixture-task-2"
+    },
+    {
+      "event": "todo_completed",
+      "todo_id": "todo-2",
+      "specialist_task_id": "fixture-task-2"
+    },
+    {
+      "event": "workflow_completed"
+    }
+  ]
+}

@@ -1,5 +1,8 @@
 """Deterministic tests for server-owned Supervisor plan and TODO progress."""
 
+import hashlib
+import json
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -7,12 +10,12 @@ import pytest
 from pydantic import ValidationError
 
 from app.contracts import (
-    EvaluationCheck,
-    EvaluationOutcome,
-    EvaluationResult,
     EvidenceReference,
     FailureInfo,
+    ToolExecutionMetadata,
+    ToolExecutionStatus,
 )
+from app.personal.registry import ToolAuthorizationReceipt, ToolReceipt
 from app.runtime import PermissionCategory, PermissionGrant
 from app.supervisor.core import PlanStep, TaskPlan
 from app.supervisor.planning import (
@@ -74,24 +77,6 @@ def approve(value: PlanningTracker) -> None:
     )
 
 
-def result(
-    task_id: str, outcome: EvaluationOutcome = EvaluationOutcome.ACCEPTED
-) -> EvaluationResult:
-    return EvaluationResult(
-        task_id=task_id,
-        agent_name="personal",
-        outcome=outcome,
-        summary="Independent evaluation completed.",
-        checks=(
-            EvaluationCheck(
-                name="evidence",
-                passed=outcome == EvaluationOutcome.ACCEPTED,
-                explanation="Fixture evaluation.",
-            ),
-        ),
-    )
-
-
 def evidence() -> EvidenceReference:
     return EvidenceReference(
         source_type="fixture",
@@ -100,18 +85,46 @@ def evidence() -> EvidenceReference:
     )
 
 
+def receipt(task_id: str) -> ToolReceipt:
+    input_json = '{"key":"alpha"}'
+    tool_name = "fixture_lookup"
+    authorization = ToolAuthorizationReceipt(
+        task_id=task_id,
+        conversation_id="conversation-1",
+        tool_name=tool_name,
+        required_permission=READ,
+        input_sha256=hashlib.sha256(input_json.encode()).hexdigest(),
+        authorized=True,
+    )
+    return ToolReceipt(
+        task_id=task_id,
+        conversation_id="conversation-1",
+        metadata=ToolExecutionMetadata(
+            tool_name=tool_name,
+            execution_id="call-1",
+            status=ToolExecutionStatus.SUCCEEDED,
+            started_at=NOW,
+            finished_at=NOW,
+        ),
+        required_permission=READ,
+        input_json=input_json,
+        output_json=json.dumps({"evidence": [evidence().model_dump(mode="json")]}),
+        evidence=(evidence(),),
+        proposed_actions=(),
+        authorization=authorization,
+    )
+
+
 def complete(value: PlanningTracker, todo_id: str, task_id: str) -> None:
-    accepted = result(task_id)
     value.start_todo(todo_id, specialist_task_id=task_id)
     value.specialist_started(todo_id, specialist_task_id=task_id)
     value.specialist_completed(todo_id, specialist_task_id=task_id)
-    value.record_evaluation(todo_id, specialist_task_id=task_id, evaluation=accepted)
     value.complete_todo(
         todo_id,
-        completion=VerifiedTodoCompletion(
+        completion=VerifiedTodoCompletion.from_receipts(
             execution_task_id=task_id,
-            evaluation=accepted,
-            evidence=evidence(),
+            conversation_id="conversation-1",
+            receipts=(receipt(task_id),),
         ),
     )
 
@@ -190,12 +203,10 @@ def test_complex_plan_tracks_dependency_aware_verified_completion_and_safe_event
         PlanningEventType.TODO_STARTED,
         PlanningEventType.SPECIALIST_STARTED,
         PlanningEventType.SPECIALIST_COMPLETED,
-        PlanningEventType.EVALUATION_COMPLETED,
         PlanningEventType.TODO_COMPLETED,
         PlanningEventType.TODO_STARTED,
         PlanningEventType.SPECIALIST_STARTED,
         PlanningEventType.SPECIALIST_COMPLETED,
-        PlanningEventType.EVALUATION_COMPLETED,
         PlanningEventType.TODO_COMPLETED,
         PlanningEventType.WORKFLOW_COMPLETED,
     ]
@@ -251,8 +262,8 @@ def test_plan_contract_rejects_duplicate_ids_unknown_dependencies_and_cycles():
         )
 
 
-def test_completed_todo_requires_accepted_verified_evidence_and_history_is_immutable():
-    with pytest.raises(ValidationError, match="accepted verified execution evidence"):
+def test_completed_todo_requires_authorized_receipts_and_history_is_immutable():
+    with pytest.raises(ValidationError, match="authorized execution evidence"):
         TodoItem(
             todo_id="todo-1",
             plan_step_id="step-1",
@@ -265,12 +276,10 @@ def test_completed_todo_requires_accepted_verified_evidence_and_history_is_immut
 
     value = tracker()
     approve(value)
-    rejected = result("specialist-1", EvaluationOutcome.NEEDS_REVISION)
     value.start_todo("todo-1", specialist_task_id="specialist-1")
-    value.record_evaluation("todo-1", specialist_task_id="specialist-1", evaluation=rejected)
-    with pytest.raises(ValueError, match="accepted evaluation"):
-        VerifiedTodoCompletion(
-            execution_task_id="specialist-1", evaluation=rejected, evidence=evidence()
+    with pytest.raises(ValueError, match="private receipts"):
+        VerifiedTodoCompletion.from_receipts(
+            execution_task_id="specialist-1", conversation_id="conversation-1", receipts=()
         )
 
     value = tracker()
@@ -284,7 +293,7 @@ def test_completed_todo_requires_accepted_verified_evidence_and_history_is_immut
     assert value.plan.todos[0] == completed
 
 
-def test_revision_reuses_frozen_scope_and_model_plan_text_cannot_grant_permissions():
+def test_model_plan_text_cannot_grant_permissions_or_expand_frozen_scope():
     value = tracker(proposes_execute=True)
     approve(value)
     frozen = value.plan.frozen_scope
@@ -293,22 +302,61 @@ def test_revision_reuses_frozen_scope_and_model_plan_text_cannot_grant_permissio
     assert frozen.tool_manifest == (FrozenToolGrant(tool_name="fixture_lookup", permission=READ),)
     assert value.plan.steps[0].proposed_permissions == (EXECUTE,)
 
-    value.start_todo("todo-1", specialist_task_id="specialist-1")
-    needs_revision = result("specialist-1", EvaluationOutcome.NEEDS_REVISION)
-    value.record_evaluation("todo-1", specialist_task_id="specialist-1", evaluation=needs_revision)
-    value.revise_todo(
-        "todo-1",
-        reason="Independent evidence check was incomplete.",
-        failed_checks=needs_revision.checks,
-    )
-
-    assert value.plan.revisions[0].frozen_scope_id == frozen.scope_id
     assert value.plan.frozen_scope == frozen
-    assert value.plan.todos[0].status == TodoStatus.PENDING
     with pytest.raises(ValueError, match="invalid plan status"):
         value.approve(
             permissions=(READ, EXECUTE),
             tool_manifest=(FrozenToolGrant(tool_name="fixture_write", permission=EXECUTE),),
+        )
+
+
+@pytest.mark.parametrize(
+    "tampering", ["identity", "authorization", "input", "output", "scope", "failed"]
+)
+def test_completion_fails_closed_for_forged_or_out_of_scope_receipts(tampering):
+    value = tracker()
+    approve(value)
+    value.start_todo("todo-1", specialist_task_id="specialist-1")
+    observed = receipt("specialist-1")
+    if tampering == "identity":
+        observed = replace(observed, task_id="other")
+    elif tampering == "authorization":
+        observed = replace(observed, authorization=None)
+    elif tampering == "input":
+        observed = replace(observed, input_json='{"key":"forged"}')
+    elif tampering == "output":
+        observed = replace(observed, output_json='{"evidence":[]}')
+    elif tampering == "scope":
+        other = PermissionGrant(permission="fixture.other", category=PermissionCategory.READ)
+        observed = replace(
+            observed,
+            required_permission=other,
+            authorization=replace(observed.authorization, required_permission=other),
+        )
+    else:
+        observed = replace(
+            observed,
+            metadata=ToolExecutionMetadata(
+                tool_name="fixture_lookup",
+                execution_id="call-1",
+                status=ToolExecutionStatus.FAILED,
+                started_at=NOW,
+                finished_at=NOW,
+                failure=FailureInfo(code="TOOL_FAILURE", message="Read failed."),
+            ),
+        )
+    with pytest.raises(ValueError):
+        proof = VerifiedTodoCompletion.from_receipts(
+            execution_task_id="specialist-1", conversation_id="conversation-1", receipts=(observed,)
+        )
+        value.complete_todo("todo-1", completion=proof)
+    assert value.plan.todos[0].status == TodoStatus.IN_PROGRESS
+
+
+def test_model_or_api_values_cannot_be_used_as_receipt_proof():
+    with pytest.raises(TypeError, match="private tool receipts"):
+        VerifiedTodoCompletion.from_receipts(
+            execution_task_id="specialist-1", conversation_id="conversation-1", receipts=({},)
         )
 
 
@@ -322,6 +370,8 @@ def test_block_and_cancellation_never_claim_completion_or_side_effect_reversal()
         failure=FailureInfo(code="TOOL_FAILURE", message="The trusted tool did not complete."),
     )
     assert value.plan.todos[0].status == TodoStatus.BLOCKED
+    with pytest.raises(ValueError, match="all tracked todos"):
+        value.workflow_completed()
     value.cancel_open_todos()
     assert value.plan.status == PlanStatus.CANCELLED
     assert value.plan.todos[0].status == TodoStatus.CANCELLED

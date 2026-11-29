@@ -14,6 +14,7 @@ type EmailWorkspaceProps = {
   selectedId: string | null;
   onSelect: (id: string) => void;
   onSearch: (query: string) => void;
+  onDownload?: (messageId: string, attachmentId: string, filename: string) => void;
   onBack: () => void;
 };
 
@@ -26,7 +27,7 @@ const filters: { id: EmailFilter; label: string }[] = [
   { id: "drafts", label: "Drafts" },
 ];
 
-export function EmailWorkspace({ result, selectedId, onSelect, onSearch, onBack }: EmailWorkspaceProps) {
+export function EmailWorkspace({ result, selectedId, onSelect, onSearch, onDownload, onBack }: EmailWorkspaceProps) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<EmailFilter>("all");
   const labelsAvailable = emailHasLabels(result);
@@ -77,7 +78,7 @@ export function EmailWorkspace({ result, selectedId, onSelect, onSearch, onBack 
         </div>
       </div>
       <div className="email-reading-panel">
-        {selected ? <EmailReadingPane message={selected} selectedIndex={selectedIndex} count={messages.length}
+        {selected ? <EmailReadingPane message={selected} selectedIndex={selectedIndex} count={messages.length} onDownload={onDownload}
           onPrevious={() => onSelect(messages[selectedIndex - 1].message_id)}
           onNext={() => onSelect(messages[selectedIndex + 1].message_id)} /> :
           <div className="email-empty"><h3>Select a message</h3><p>Choose one of the returned messages to read its available details.</p></div>}
@@ -86,8 +87,9 @@ export function EmailWorkspace({ result, selectedId, onSelect, onSearch, onBack 
   </section>;
 }
 
-function EmailReadingPane({ message, selectedIndex, count, onPrevious, onNext }: {
+function EmailReadingPane({ message, selectedIndex, count, onPrevious, onNext, onDownload }: {
   message: EmailMessage; selectedIndex: number; count: number; onPrevious: () => void; onNext: () => void;
+  onDownload?: (messageId: string, attachmentId: string, filename: string) => void;
 }) {
   return <article className="email-reading" aria-label="Selected email">
     <div className="email-reading-actions">
@@ -111,6 +113,7 @@ function EmailReadingPane({ message, selectedIndex, count, onPrevious, onNext }:
       <p>Attachment information was not retrieved.</p> : message.attachments.length === 0 ? <p>No attachments.</p> :
       <ul>{message.attachments.map((attachment, index) => <li key={`${attachment.filename}-${index}`}>
         {attachment.filename || "Unnamed attachment"} <span>({attachment.mime_type}{attachment.size_bytes !== null ? ` · ${attachment.size_bytes} bytes` : ""})</span>
+        {attachment.attachment_id && onDownload && <button type="button" onClick={() => onDownload(message.message_id, attachment.attachment_id!, attachment.filename)}>Download safely</button>}
       </li>)}</ul>}</div>
   </article>;
 }

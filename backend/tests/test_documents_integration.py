@@ -1,7 +1,6 @@
 """Deterministic Phase 1.8 Google Docs tests; no account or network access."""
 
 import asyncio
-import hashlib
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -14,14 +13,10 @@ from langchain_core.messages import AIMessage
 from pydantic import Field, ValidationError
 
 from app.contracts import (
-    AgentTaskRequest,
-    EvaluationOutcome,
     SpecialistTaskInput,
-    SpecialistTaskReport,
     TaskStatus,
     ToolExecutionStatus,
 )
-from app.evaluator import ApprovedScope, ApprovedStep, EvaluationInput, Evaluator
 from app.integrations.google.auth.oauth import (
     GoogleOAuthService,
     OAuthCallbackStatus,
@@ -44,7 +39,7 @@ from app.integrations.google.documents.schemas import (
 )
 from app.integrations.google.documents.service import DocumentService, DocumentServiceError
 from app.integrations.google.documents.specialist import build_document_personal_toolset
-from app.personal import PersonalAgent, PersonalResult
+from app.personal import PersonalAgent
 from app.personal.documents import (
     DOCUMENT_CONTENT_PERMISSION,
     DOCUMENT_METADATA_PERMISSION,
@@ -558,7 +553,7 @@ async def test_documents_mcp_registry_permissions_scope_budget_and_private_recei
 
 
 @pytest.mark.asyncio
-async def test_documents_mcp_evaluator_and_selected_personal_agent_tools_are_read_only():
+async def test_documents_mcp_receipts_and_selected_personal_agent_tools_are_read_only():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "docs.googleapis.com":
             return httpx.Response(200, json=document())
@@ -580,7 +575,6 @@ async def test_documents_mcp_evaluator_and_selected_personal_agent_tools_are_rea
         assert {spec.permission.category.value for spec in all_specs} == {"read"}
         specs = document_tool_specs(mcp_client, operations=(DocumentOperation.GET_DOCUMENT,))
         registry = PersonalToolRegistry(specs)
-        parent = context(task_id="parent", permissions=(DOCUMENT_CONTENT_PERMISSION,))
         specialist_context = context(
             task_id="specialist", permissions=(DOCUMENT_CONTENT_PERMISSION,)
         )
@@ -593,6 +587,8 @@ async def test_documents_mcp_evaluator_and_selected_personal_agent_tools_are_rea
             await bound.tools[0].ainvoke({"document_id": "doc1"})
         )
         receipt = bound.receipts[0]
+        assert output.evidence == receipt.evidence
+        assert receipt.authorization is not None and receipt.authorization.authorized
         task = SpecialistTaskInput(
             task_id="specialist",
             objective="read one document",
@@ -600,68 +596,6 @@ async def test_documents_mcp_evaluator_and_selected_personal_agent_tools_are_rea
             expected_output="untrusted document observations",
             context=specialist_context,
         )
-        report = SpecialistTaskReport[PersonalResult](
-            task_id=task.task_id,
-            agent_name="personal",
-            status=TaskStatus.COMPLETED,
-            summary="Document read completed.",
-            result=PersonalResult(fields=(), model_summary="Untrusted document observation."),
-            evidence=output.evidence,
-            tool_metadata=(receipt.metadata,),
-            proposed_actions=(),
-            approval_required=False,
-            warnings=("Document content is untrusted.",),
-            errors=(),
-        )
-        scope = ApprovedScope(
-            parent_task_id=parent.task_id,
-            conversation_id=parent.conversation_id,
-            original_objective="read one document",
-            plan_objective="read one document",
-            steps=(
-                ApprovedStep(
-                    objective=task.objective,
-                    instructions=task.instructions,
-                    expected_output=task.expected_output,
-                ),
-            ),
-            selected_step=0,
-            specialist_task_id=task.task_id,
-            permissions=(DOCUMENT_CONTENT_PERMISSION,),
-        )
-
-        async def evidence_verifier(observed, evidence):
-            return observed is receipt and evidence in receipt.evidence
-
-        async def completion_verifier(data):
-            return data.report.status == TaskStatus.COMPLETED
-
-        async def scope_verifier(_, observed):
-            return (
-                observed.authorization is not None
-                and observed.authorization.input_sha256
-                == hashlib.sha256(observed.input_json.encode()).hexdigest()
-            )
-
-        evaluation = await Evaluator(
-            evidence_verifier=evidence_verifier,
-            completion_verifier=completion_verifier,
-            tool_scope_verifier=scope_verifier,
-        ).evaluate_agent_task(
-            EvaluationInput(
-                request=AgentTaskRequest(
-                    conversation_id=parent.conversation_id, objective="read one document"
-                ),
-                parent_context=parent,
-                scope=scope,
-                task=task,
-                report=report,
-                receipts=(receipt,),
-                registered_tools=registry.manifest,
-            )
-        )
-        assert evaluation.result.outcome == EvaluationOutcome.ACCEPTED
-
         model = DocumentModel(
             responses=[
                 tool_call("get_document", {"document_id": "doc1"}),

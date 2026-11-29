@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node scripts/with-public-maps-env.mjs next dev --hostname localhost",
+    "dev": "node scripts/with-public-maps-env.mjs next dev --webpack --hostname localhost",
     "build": "node scripts/with-public-maps-env.mjs next build",
     "start": "node scripts/with-public-maps-env.mjs next start --hostname localhost",
     "lint": "eslint .",

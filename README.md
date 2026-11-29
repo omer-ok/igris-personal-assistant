@@ -24,9 +24,9 @@ From the project root, run:
 python3 dev.py
 ```
 
-The launcher checks ports 8000 and 3000 with `lsof`, creates a fresh local token in memory, and passes the same token to both servers. It sets the frontend backend URL to `http://localhost:8000` for this local session. It checks that its own processes hold the ports and that both health endpoints respond before reporting readiness. The backend loads the root `.env`; Next.js reads only the explicit public Maps values from it. The frontend server forwards API requests to the backend with the shared token; the token is not sent to the browser.
+The launcher checks ports 8000 and 3000 with `lsof`, creates a fresh local token in memory, and passes the same token to both servers. It sets the frontend backend URL to `http://localhost:8000` for this local session. It checks that its own processes hold the ports and that both health endpoints respond before reporting readiness. The backend loads the root `.env`; Next.js reads only the explicit public Maps values from it. The frontend server forwards API requests to the backend with the shared token; the token is not sent to the browser. Development uses Next.js Webpack mode because the prior Turbopack cache produced a reproducible HMR hash-mismatch reload loop in this repository.
 
-Open [http://localhost:3000](http://localhost:3000). Press Ctrl+C in the launcher terminal to stop both services. If either service exits unexpectedly, the launcher stops the other. Google credentials are memory-only, so reconnect Google after a restart.
+Open [http://localhost:3000](http://localhost:3000). Press Ctrl+C in the launcher terminal to stop both services. If either service exits unexpectedly, the launcher stops the other. Gmail refresh credentials now use macOS Keychain and restore for the authorizing browser after restart; connect once after this update. Calendar and Documents credentials still require reconnection after restart. See [Gmail Keychain setup and verification](docs/gmail-keychain.md).
 
 Check the backend health endpoint in another terminal:
 
@@ -36,6 +36,11 @@ curl --fail http://localhost:3000/api/v1/health
 ```
 
 If a port is already in use, the launcher exits without stopping the existing process. Inspect the owner with `lsof -nP -iTCP:8000 -iTCP:3000 -sTCP:LISTEN` and stop it yourself before retrying. The launcher resolves its location dynamically and starts the backend with `uv run --locked python -m uvicorn`; this avoids relying on the Uvicorn executable's absolute shebang after moving the project. If the virtual environment itself is broken after a move, repair it separately using the locked dependencies.
+
+The launcher does not enable Python auto-reload. After backend edits, stop it
+with Ctrl+C and start it again before testing. Gmail retrieval now supports
+long attachment IDs and reports partial results; see the [malformed-response
+investigation](docs/gmail-malformed-response.md) for the confirmed cause and checks.
 
 To run the services separately, give both processes the same independently generated `IGRIS_LOCAL_API_TOKEN` of at least 32 characters. Do not paste secrets into source files or put the token in a `NEXT_PUBLIC_` variable. The backend rejects chat if its token is missing or too short; the token is server-to-server authentication between Next.js and FastAPI, never browser JavaScript.
 
@@ -67,7 +72,7 @@ The existing `.env` may contain secrets. Keep it private and untracked; Git igno
 
 ## Google OAuth, Gmail, Calendar, Documents, Maps, and Places read-only boundaries
 
-Phase 1.5 adds an isolated, memory-only Google OAuth web-server flow. It uses
+Phase 1.5 adds an isolated Google OAuth web-server flow. It uses
 session-bound one-time state, PKCE, exact callback matching, actual-grant
 scope checks, refresh coordination, and best-effort revocation. Tokens are
 never sent to browser responses, models, logs, or fixtures.
@@ -78,9 +83,12 @@ Phase 1.6 adds the fixed
 behind a dedicated official-MCP server/client boundary and can be composed
 into a Personal Agent registry only with trusted, server-selected operations.
 It supports message search/listing, message and thread retrieval, metadata,
-labels, and attachment metadata. It does not send, alter, delete, archive,
-mark read, draft, download, or process attachments. Gmail content is bounded
-and explicitly untrusted; it is not persistent.
+labels, attachment metadata, and bounded full-message batches for the Email
+workspace. Explicit attachment downloads are limited to an attachment ID from
+an accepted result, rechecked through the session/conversation capability and
+kept outside model messages and receipts. It does not send, alter, delete,
+archive, mark read, draft, automatically download, or process attachments.
+Gmail content is bounded and explicitly untrusted; it is not persistent.
 
 Phase 1.7 adds the fixed
 `/api/v1/integrations/google/calendar/authorize` route, which requests only
@@ -96,8 +104,9 @@ responds to no events.
 
 See [Google OAuth, Gmail, Calendar, Documents, Maps, and Places setup/security notes](docs/google-oauth.md)
 and the dedicated [Maps and Places setup guide](docs/google-maps-places.md)
-before configuring Google Cloud. There is no persistent credential, Places
-storage, or token encryption. Chat-driven Google work is read-only, requires
+before configuring Google Cloud. Only Gmail refresh credentials persist, using
+native macOS Keychain; there is no persistent Places storage or custom token
+encryption. Chat-driven Google work is read-only, requires
 an actual browser OAuth grant, and remains bounded by the server-owned scope
 and receipt policies.
 
@@ -135,19 +144,23 @@ Start the two local services as above and use `http://localhost:3000` consistent
 
 1. Send `Hello`. Igris should reply naturally without a task plan, TODO list, tool call, or external action.
 2. Send a general question. With a configured server-side OpenAI key, it uses the bounded, tool-free conversation path. It must not show a planning-completed placeholder.
-3. Send a Gmail, Calendar, or Google Docs read request while disconnected. The chat response should show only the matching **Connect** button. Click it, complete the Google consent screen, return to the dashboard, review the restored request, and press Send. The button routes only to that integration's fixed incremental read-scope endpoint.
-4. Send `Find nearby cafes`. The dashboard must ask for a location; it must not access location automatically. Choose **Use my location** in response to the prompt, or enter a city/neighborhood manually. A successful evaluated request renders its map inline in that chat response, with markers and a selected-place panel—not as an unrelated blank map.
+3. Send a Gmail, Calendar, or Google Docs read request while disconnected. The chat response should show only the matching **Connect** button. Gmail resumes the original read request automatically once after successful consent, using server-owned state bound to the session and OAuth callback. Calendar and Docs still restore the prompt for explicit Send. The button routes only to that integration's fixed incremental read-scope endpoint. Test both `Find the email from Nazi Omer` and `Fetch my latest five emails`; neither should require a second login within a valid connected session.
+4. Send `Find a KFC near me`. If location permission is not granted, use the inline **Share precise location** action to open Chrome's native prompt. If permission is granted, each new nearby request obtains a fresh one-shot reading. Denied/unavailable location offers manual neighbourhood entry. Places results, alternatives and the interactive map appear directly in chat; there is no separate Places tab. Try `Which one is closest?`, `Show me directions`, or the details/hours/photos actions. Related follow-ups reuse a five-minute structured search context. An explicit locality applies only to that search. **Forget current location** clears the associated context. See [inline Places acceptance](docs/places-inline-chat.md) for verified scenarios and limitations.
 5. Check the browser console and backend logs for only event names, status codes, operation categories, and timings. They must not contain message text, coordinates, OAuth codes/tokens, API keys, raw Places data, or receipt payloads.
 6. Select a returned place and ask `Show opening hours of this place`. Check that the answer is tied to the selected place. Change the selected card or marker and repeat. Selection capabilities expire after five minutes; repeat the search when necessary.
 
-These are acceptance checks, not a record that live tests have passed. Gmail
-list results currently contain identifiers rather than subject/sender metadata,
-thread responses provide excerpts, and evaluated photo display is outstanding.
+7. After connecting Gmail, try `Check my email`, `Find unread job emails`, `Find emails from <sender>`, and `Find emails sent to <recipient>`. The Email workspace should receive up to 10 full bounded messages by default, selecting a loaded message must be local, and `Summarize this email` should produce a concise chat response without copying the full body. An attachment download must require the current email capability.
+8. Try `Find a burger spot near me`. A stale location capability from a backend restart should cause one fresh browser-location reading and one automatic retry; returned restaurants should appear as numbered markers.
+
+These are acceptance checks, not a record that live tests have passed. Live
+Gmail and attachment-download verification and photo display through the agent
+workflow remain outstanding.
 
 Troubleshooting:
 
 - **Connect button does not retain the session:** confirm both the browser URL and `IGRIS_BACKEND_URL` use `localhost`, then confirm the exact callback URI and test-user/consent configuration in Google Cloud.
 - **Places temporarily unavailable:** verify the server key is present only as `GOOGLE_MAPS_SERVER_API_KEY`, differs from the public browser key, and is restricted to Places API (New). A 429 is rate limiting; a 502 indicates a malformed or unexpected provider response; a 503 is configuration, credentials, networking, or upstream availability. The UI intentionally hides raw provider diagnostics.
+- **Google Maps reports `BillingNotEnabledMapError`:** enable billing for the Google Cloud project associated with the browser Maps key, and confirm Maps JavaScript API is enabled. A Places HTTP 403 also requires checking the server key's project, Places API (New), billing, and key restrictions; a 403 alone does not identify which setting is responsible.
 - **Map does not render but results do:** configure both `NEXT_PUBLIC_GOOGLE_MAPS_API_KEY` and `NEXT_PUBLIC_GOOGLE_MAP_ID`, restrict the browser key to local development referrers and Maps JavaScript API, then restart Next.js so its public build-time variables reload.
 - **General chat is unavailable:** check only that the backend has its server-side model configuration. Do not put `OPENAI_API_KEY` in any `NEXT_PUBLIC_` variable or paste it into browser tools.
 
@@ -177,10 +190,13 @@ The optional tool-based structured-output fallback counts its synthetic schema c
 
 ### Supervisor planning and TODO progress
 
-Planning and execution are process-local. The chat event stream exposes fixed,
-non-sensitive events for actual planning, specialist and tool activity; it does
-not expose receipts, credentials, tool inputs or model reasoning. The terminal
-event reflects the final response, and cancellation cannot undo external effects.
+Planning and execution are process-local. Multi-step plans have an in-memory
+TODO snapshot; a step starts on actual dispatch and completes only after its
+authorized receipts are checked. Single-step tasks do not show an empty TODO
+list. The chat event stream exposes fixed, non-sensitive events and bounded step
+numbers for actual planning, specialist and tool activity; it does not expose
+receipts, credentials, tool inputs or model reasoning. The terminal event
+reflects the final response, and cancellation cannot undo external effects.
 
 ## Personal Agent
 
@@ -216,9 +232,15 @@ Photo display through the workflow is not yet connected. Place text
 is untrusted data; Igris does not follow instructions found in it.
 
 An explicit nearby request asks the browser for device location using its native
-permission prompt and shows acquisition progress. Granted coordinates are sent
-only with the authenticated task, used to center the map and nearby search, and
-are not placed in URLs. A distinct marker identifies the device location.
+permission prompt and shows acquisition progress when no reusable capability is
+available. Granted coordinates are sent only with the authenticated task and
+retained in a bounded process-local entry. The browser stores only its opaque,
+conversation-bound token in session storage—never coordinates. The entry lasts
+until the user refreshes/replaces it, explicitly forgets it, bounded eviction,
+or backend restart. Coordinates are not placed in URLs or logs. A distinct
+marker identifies the device location, while numbered Advanced Markers identify
+results. Generic category searches use a 5 km Nearby restriction; arbitrary
+business names use Text Search with a 5 km location bias.
 Denied, timed-out or unavailable location can be retried, or the user can enter
 a city, neighborhood or address instead. Igris does not silently replace device
 location with a default. Selected-place follow-ups use the short-lived server
@@ -234,20 +256,25 @@ automatically; the conversation and the selected result remain available when
 the user returns to chat. On smaller screens a workspace replaces the chat
 panel and provides an explicit **Back to conversation** action.
 
-The Email workspace renders only a bounded projection of Gmail observations
-from accepted, independently verified private receipts. Recent-email results
-can include sender and subject metadata. Message body, recipient, date,
-labels, and attachment metadata are shown only after the underlying Gmail
-operation retrieved them; unavailable data is labelled as unavailable rather
-than invented. A selected email uses a five-minute, memory-only,
+The Email workspace renders only a bounded projection joined to private receipts
+checked for authorization and provenance. Search and list requests retrieve 10
+full bounded messages by default and at most 20. Bodies remain in a request-local
+private capture while model-visible tool output contains resource references and
+a digest. Selected-message follow-ups use the same capture boundary, so their
+body is not returned to the Personal Agent model. Message body, recipient, date, labels, and attachment metadata are
+shown only after the underlying Gmail operation retrieved them; unavailable data
+is labelled as unavailable rather than invented. Selecting an already loaded
+message is local and does not start another agent run. An explicit chat follow-up
+uses a five-minute, memory-only,
 browser-session-and-conversation-bound capability for a read-only follow-up.
 The browser never sends an arbitrary Gmail message ID as authority.
 
 Formatted email is sanitized to a formatting-only allowlist and displayed in
 a sandboxed iframe that blocks network access and scripts. Content is bounded;
-the interface marks truncated messages. Attachment metadata is displayed, but
-user-facing attachment downloads and selected-email summaries are not yet
-available through the evaluated Supervisor workflow.
+the interface marks truncated messages. Chat summaries use bounded message
+metadata/snippets instead of copying full bodies. Attachments with an observed
+attachment ID expose an explicit safe-download action; bytes are capped, served
+as `application/octet-stream` with `nosniff`, and never enter a model or receipt.
 
 The chat endpoint also has a POST event-stream variant used by the dashboard.
 It emits fixed, non-sensitive workflow and tool status observations as they
@@ -261,8 +288,8 @@ around a selected place uses an ephemeral server-issued capability and that
 place's observed coordinates. The map shows the selected place as a distinct
 anchor marker alongside newly returned nearby results. Free-form named
 landmarks use a Places text search without pretending that model-generated
-coordinates are trustworthy. OAuth grants remain memory-only, and reconnection
-after a restart is necessary. Full browser and live-account acceptance remains
+coordinates are trustworthy. Calendar and Documents grants remain memory-only.
+Gmail uses the approved Keychain store. Full browser and live-account acceptance remains
 outstanding.
 
 The Places service permits photo requests only with short-lived names returned by a current Places response; the
@@ -271,3 +298,11 @@ It stores no image bytes, image URLs, place result text, or permanent Maps
 data. Details, search results, and photos remain in the current process/UI
 session only. See [the Maps guide](docs/google-maps-places.md) for attribution,
 billing, and Google policy constraints.
+
+## Gmail chat remediation
+
+Gmail results now render inside the conversation, with expandable returned
+content, attachment actions, and observed MCP activity. See
+[the remediation record](docs/gmail-chat-remediation.md) for configuration,
+tests, limitations, and the real-account smoke test. Secure refresh-token
+persistence and live acceptance are still outstanding.

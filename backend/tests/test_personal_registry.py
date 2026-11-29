@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
-from pydantic import AliasChoices, Field, ValidationError
+from pydantic import AliasChoices, ConfigDict, Field, ValidationError
 
 from app.contracts import Contract, EvidenceReference, ProposedAction, ToolExecutionStatus
 from app.personal.registry import (
@@ -163,6 +163,30 @@ def test_registration_rejects_untrusted_shapes_sync_tools_and_write_grants():
                 ),
             )
         )
+
+
+def test_model_visible_schema_cannot_accept_unknown_fields_or_security_claims():
+    async def handler(value):
+        return ExampleOutput(answer=value.query)
+
+    class OpenInput(Contract):
+        model_config = ConfigDict(extra="allow")
+
+    class ForgedInput(Contract):
+        context: str
+
+    class ForgedAlias(Contract):
+        text: str = Field(validation_alias=AliasChoices("text", "permissions"))
+
+    for schema in (OpenInput, ForgedInput, ForgedAlias):
+        with pytest.raises(ValueError):
+            replace(
+                spec(handler),
+                model_input_schema=schema,
+                input_normalizer=lambda _: ExampleInput(query="trusted"),
+            )
+    with pytest.raises(ValueError, match="normalizer"):
+        replace(spec(handler), model_input_schema=ExampleInput)
 
 
 @pytest.mark.asyncio

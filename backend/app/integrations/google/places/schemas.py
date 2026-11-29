@@ -7,7 +7,7 @@ provider JSON nor provider-controlled instructions cross the tool boundary.
 
 import hashlib
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import Field, StrictBool, StringConstraints, field_validator, model_validator
@@ -100,7 +100,10 @@ class PlaceRectangle(Contract):
 
 
 class PlaceTextSearchInput(Contract):
+    exclude_place_ids: Annotated[tuple[_PlaceId, ...], Field(max_length=20)] = ()
     query: _Query
+    open_now: StrictBool = False
+    rank_preference: Literal["DISTANCE", "RELEVANCE"] | None = None
     location_bias: PlaceCircle | None = None
     location_restriction: PlaceRectangle | None = None
     included_type: _PlaceType | None = None
@@ -115,6 +118,7 @@ class PlaceTextSearchInput(Contract):
 
 
 class PlaceNearbySearchInput(Contract):
+    exclude_place_ids: Annotated[tuple[_PlaceId, ...], Field(max_length=20)] = ()
     center: PlaceCoordinate
     radius_meters: Annotated[float, Field(gt=0, le=50_000)]
     included_types: Annotated[tuple[_PlaceType, ...], Field(min_length=1, max_length=50)]
@@ -220,6 +224,8 @@ class Place(Contract):
     user_rating_count: Annotated[int, Field(strict=True, ge=0)] | None = None
     google_maps_uri: _Url | None = None
     business_status: PlaceUntrustedText | None = None
+    phone_number: PlaceUntrustedText | None = None
+    website_uri: _Url | None = None
     regular_opening_hours: PlaceOpeningHours | None = None
     current_opening_hours: PlaceOpeningHours | None = None
     time_zone: Annotated[str, StringConstraints(max_length=128)] | None = None
@@ -235,6 +241,20 @@ class Place(Contract):
         parsed = urlsplit(value)
         if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
             raise ValueError("Google Maps URI must be an HTTPS URL without credentials")
+        return value
+
+    @field_validator("website_uri")
+    @classmethod
+    def safe_website_uri(cls, value: str | None) -> str | None:
+        if value is not None:
+            parsed = urlsplit(value)
+            if (
+                parsed.scheme not in {"http", "https"}
+                or not parsed.netloc
+                or parsed.username
+                or parsed.password
+            ):
+                raise ValueError("website must be an HTTP(S) URL without credentials")
         return value
 
 

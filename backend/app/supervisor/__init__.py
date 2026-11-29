@@ -20,7 +20,6 @@ from app.supervisor.model import (
 from app.supervisor.planning import (
     PlanningEventType,
     PlanningLifecycleEvent,
-    PlanRevision,
     PlanStatus,
     SupervisorExecutionPlan,
     SupervisorPlanStep,
@@ -31,7 +30,6 @@ from app.supervisor.planning import (
 __all__ = [
     "ConversationResponse",
     "ModelSettings",
-    "PlanRevision",
     "PlanStatus",
     "PlanStep",
     "PlanningEventType",

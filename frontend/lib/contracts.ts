@@ -1,14 +1,15 @@
-import { isPlaceMapResponse, type PlaceMapResponse } from "./places.ts";
+import { isPlaceMapResponse, isPlaceDetailsResponse, isPlaceHoursResponse, isPlacePhotosResponse, type PlaceDetailsResponse, type PlaceHoursResponse, type PlacePhotosResponse, type PlaceMapResponse } from "./places.ts";
 import { isEmailWorkspaceResult, type EmailWorkspaceResult } from "./email.ts";
 
 export type HealthResponse = { status: "ok" };
 export type ChatHistoryTurn = { role: "user" | "assistant"; content: string };
-export type ChatLocation = { latitude: number; longitude: number };
+export type ChatLocation = { latitude: number; longitude: number; accuracy_meters?: number; captured_at?: string };
 export type ChatRequest = {
   message: string;
   conversation_id?: string;
   history?: ChatHistoryTurn[];
   location?: ChatLocation;
+  location_capability_token?: string;
   location_hint?: string;
   selected_place_id?: string;
   place_selection_token?: string;
@@ -29,7 +30,13 @@ export type ChatResponse = {
   error?: { code: string; message: string; retryable?: boolean } | null;
   authorization_actions?: ChatAuthorizationAction[];
   location_request?: ChatLocationRequest | null;
+  location_context?: ChatLocationContext | null;
+  location_capability_token?: string | null;
   places?: PlaceMapResponse | null;
+  place_details?: PlaceDetailsResponse | null;
+  place_hours?: PlaceHoursResponse | null;
+  place_photos?: PlacePhotosResponse | null;
+  directions_url?: string | null;
   place_selection_token?: string | null;
   email?: EmailWorkspaceResult | null;
   email_selection_token?: string | null;
@@ -40,6 +47,12 @@ export type ChatAuthorizationAction = {
   url: "/api/v1/integrations/google/gmail/authorize" | "/api/v1/integrations/google/calendar/authorize" | "/api/v1/integrations/google/documents/authorize";
 };
 export type ChatLocationRequest = { message: string; manual_location_supported: boolean };
+export type ChatLocationContext = {
+  coordinate: ChatLocation;
+  radius_meters: number;
+  source: "device" | "selected_place";
+  reused: boolean;
+};
 export type TodoStatus = "pending" | "in_progress" | "completed" | "blocked" | "cancelled";
 export type PlanStatus =
   | "proposed"
@@ -49,9 +62,7 @@ export type PlanStatus =
   | "completed"
   | "failed"
   | "needs_approval"
-  | "needs_revision"
   | "cancelled";
-export type EvaluationOutcome = "accepted" | "rejected" | "needs_revision" | "needs_human_approval";
 
 export type SupervisorTodo = {
   todo_id: string;
@@ -60,14 +71,12 @@ export type SupervisorTodo = {
   specialist?: string;
   execution_task_id?: string;
   blocker?: { code: string; message: string };
-  evaluation_outcome?: EvaluationOutcome;
 };
 
 export type SupervisorProgressEvent = {
   event: string;
   todo_id?: string;
   specialist_task_id?: string;
-  evaluation_outcome?: EvaluationOutcome;
 };
 
 export type SupervisorProgress = {
@@ -91,14 +100,7 @@ const planStatuses = new Set<PlanStatus>([
   "completed",
   "failed",
   "needs_approval",
-  "needs_revision",
   "cancelled",
-]);
-const evaluationOutcomes = new Set<EvaluationOutcome>([
-  "accepted",
-  "rejected",
-  "needs_revision",
-  "needs_human_approval",
 ]);
 const taskStatuses = new Set<TaskStatus>(["pending", "running", "completed", "failed", "needs_approval", "needs_revision"]);
 const toolStatuses = new Set<ChatToolStatus["status"]>(["succeeded", "failed", "denied", "timed_out", "cancelled"]);
@@ -108,7 +110,9 @@ function isNonEmptyString(value: unknown): value is string {
 }
 
 function isCoordinate(value: unknown): value is ChatLocation {
-  return isRecord(value) && hasOnlyKeys(value, ["latitude", "longitude"]) &&
+  return isRecord(value) && hasOnlyKeys(value, ["latitude", "longitude", "accuracy_meters", "captured_at"]) &&
+    (value.accuracy_meters === undefined || (typeof value.accuracy_meters === "number" && Number.isFinite(value.accuracy_meters) && value.accuracy_meters >= 0 && value.accuracy_meters <= 100000)) &&
+    (value.captured_at === undefined || (typeof value.captured_at === "string" && /Z$/.test(value.captured_at) && Number.isFinite(Date.parse(value.captured_at)))) &&
     typeof value.latitude === "number" && Number.isFinite(value.latitude) && value.latitude >= -90 && value.latitude <= 90 &&
     typeof value.longitude === "number" && Number.isFinite(value.longitude) && value.longitude >= -180 && value.longitude <= 180;
 }
@@ -134,32 +138,36 @@ function isLocationRequest(value: unknown): value is ChatLocationRequest {
     isNonEmptyString(value.message) && value.message.length <= 240 && typeof value.manual_location_supported === "boolean";
 }
 
+function isLocationContext(value: unknown): value is ChatLocationContext {
+  return isRecord(value) && hasOnlyKeys(value, ["coordinate", "radius_meters", "source", "reused"]) &&
+    isCoordinate(value.coordinate) && typeof value.radius_meters === "number" &&
+    Number.isFinite(value.radius_meters) && value.radius_meters > 0 && value.radius_meters <= 50_000 &&
+    (value.source === "device" || value.source === "selected_place") && typeof value.reused === "boolean";
+}
+
 function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
   return Object.keys(value).every((key) => allowed.includes(key));
 }
 
 function isSupervisorTodo(value: unknown): value is SupervisorTodo {
   if (!isRecord(value) || !hasOnlyKeys(value, [
-    "todo_id", "description", "status", "specialist", "execution_task_id", "blocker", "evaluation_outcome",
+    "todo_id", "description", "status", "specialist", "execution_task_id", "blocker",
   ])) return false;
   if (!isNonEmptyString(value.todo_id) || !isNonEmptyString(value.description) ||
     typeof value.status !== "string" || !todoStatuses.has(value.status as TodoStatus)) return false;
   if (value.specialist !== undefined && !isNonEmptyString(value.specialist)) return false;
   if (value.execution_task_id !== undefined && !isNonEmptyString(value.execution_task_id)) return false;
-  if (value.evaluation_outcome !== undefined &&
-    (typeof value.evaluation_outcome !== "string" || !evaluationOutcomes.has(value.evaluation_outcome as EvaluationOutcome))) return false;
   if (value.blocker !== undefined && (!isRecord(value.blocker) || !hasOnlyKeys(value.blocker, ["code", "message"]) ||
     !isNonEmptyString(value.blocker.code) || !isNonEmptyString(value.blocker.message))) return false;
   return true;
 }
 
 function isSupervisorProgressEvent(value: unknown): value is SupervisorProgressEvent {
-  if (!isRecord(value) || !hasOnlyKeys(value, ["event", "todo_id", "specialist_task_id", "evaluation_outcome"])) return false;
+  if (!isRecord(value) || !hasOnlyKeys(value, ["event", "todo_id", "specialist_task_id"])) return false;
   if (!isNonEmptyString(value.event)) return false;
   if (value.todo_id !== undefined && !isNonEmptyString(value.todo_id)) return false;
   if (value.specialist_task_id !== undefined && !isNonEmptyString(value.specialist_task_id)) return false;
-  return value.evaluation_outcome === undefined ||
-    (typeof value.evaluation_outcome === "string" && evaluationOutcomes.has(value.evaluation_outcome as EvaluationOutcome));
+  return true;
 }
 
 export function isHealthResponse(value: unknown): value is HealthResponse {
@@ -167,7 +175,7 @@ export function isHealthResponse(value: unknown): value is HealthResponse {
 }
 
 export function isChatResponse(value: unknown): value is ChatResponse {
-  if (!isRecord(value) || !hasOnlyKeys(value, ["task_id", "conversation_id", "status", "message", "progress", "evidence", "tools", "error", "authorization_actions", "location_request", "places", "place_selection_token", "email", "email_selection_token"]) ||
+  if (!isRecord(value) || !hasOnlyKeys(value, ["task_id", "conversation_id", "status", "message", "progress", "evidence", "tools", "error", "authorization_actions", "location_request", "location_context", "location_capability_token", "places", "place_details", "place_hours", "place_photos", "directions_url", "place_selection_token", "email", "email_selection_token"]) ||
     !isNonEmptyString(value.task_id) || !isNonEmptyString(value.conversation_id) || !isNonEmptyString(value.message) ||
     typeof value.status !== "string" || !taskStatuses.has(value.status as TaskStatus)) return false;
   if (value.progress !== undefined && value.progress !== null && !isSupervisorProgress(value.progress)) return false;
@@ -179,6 +187,12 @@ export function isChatResponse(value: unknown): value is ChatResponse {
     typeof item.status === "string" && toolStatuses.has(item.status as ChatToolStatus["status"])) )) return false;
   if (value.authorization_actions !== undefined && (!Array.isArray(value.authorization_actions) || !value.authorization_actions.every(isAuthorizationAction))) return false;
   if (value.location_request !== undefined && value.location_request !== null && !isLocationRequest(value.location_request)) return false;
+  if (value.location_context !== undefined && value.location_context !== null && !isLocationContext(value.location_context)) return false;
+  if (value.location_capability_token !== undefined && value.location_capability_token !== null && (typeof value.location_capability_token !== "string" || !/^[A-Za-z0-9_-]{32,100}$/.test(value.location_capability_token))) return false;
+  if (value.place_details != null && !isPlaceDetailsResponse(value.place_details)) return false;
+  if (value.place_hours != null && !isPlaceHoursResponse(value.place_hours)) return false;
+  if (value.place_photos != null && !isPlacePhotosResponse(value.place_photos)) return false;
+  if (value.directions_url != null && (typeof value.directions_url !== "string" || !value.directions_url.startsWith("https://www.google.com/maps/dir/?api=1&"))) return false;
   if (value.places !== undefined && value.places !== null && !isPlaceMapResponse(value.places)) return false;
   if (value.place_selection_token !== undefined && value.place_selection_token !== null && (typeof value.place_selection_token !== "string" || !/^[A-Za-z0-9_-]{32,100}$/.test(value.place_selection_token))) return false;
   if (value.email !== undefined && value.email !== null && !isEmailWorkspaceResult(value.email)) return false;
@@ -190,11 +204,13 @@ export function isChatResponse(value: unknown): value is ChatResponse {
 }
 
 export function isChatRequest(value: unknown): value is ChatRequest {
-  if (!isRecord(value) || !hasOnlyKeys(value, ["message", "conversation_id", "history", "location", "location_hint", "selected_place_id", "place_selection_token", "selected_email_id", "email_selection_token"]) ||
+  if (!isRecord(value) || !hasOnlyKeys(value, ["message", "conversation_id", "history", "location", "location_capability_token", "location_hint", "selected_place_id", "place_selection_token", "selected_email_id", "email_selection_token"]) ||
     typeof value.message !== "string" || value.message.trim().length === 0 || value.message.length > 4000) return false;
   if (value.conversation_id !== undefined && (!isNonEmptyString(value.conversation_id) || value.conversation_id.length < 8 || value.conversation_id.length > 128)) return false;
   if (value.history !== undefined && (!Array.isArray(value.history) || value.history.length > 6 || !value.history.every(isChatHistoryTurn))) return false;
   if (value.location !== undefined && !isCoordinate(value.location)) return false;
+  if (value.location_capability_token !== undefined && (typeof value.location_capability_token !== "string" || !/^[A-Za-z0-9_-]{32,100}$/.test(value.location_capability_token))) return false;
+  if (value.location_capability_token !== undefined && value.conversation_id === undefined) return false;
   if ((value.selected_place_id === undefined) !== (value.place_selection_token === undefined)) return false;
   if (value.selected_place_id !== undefined && (typeof value.selected_place_id !== "string" || !/^[A-Za-z0-9_-]{1,256}$/.test(value.selected_place_id))) return false;
   if (value.place_selection_token !== undefined && (typeof value.place_selection_token !== "string" || !/^[A-Za-z0-9_-]{32,100}$/.test(value.place_selection_token))) return false;

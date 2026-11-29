@@ -1,5 +1,7 @@
 """Closed Gmail contracts and bounded, explicitly untrusted email content."""
 
+import hashlib
+import json
 from typing import Annotated
 
 from pydantic import Field, StrictBool, StringConstraints, field_validator
@@ -17,6 +19,9 @@ _Identifier = Annotated[
     ),
 ]
 _PageToken = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1024)]
+AttachmentIdentifier = Annotated[
+    str, StringConstraints(min_length=1, max_length=4096, pattern=r"^[A-Za-z0-9_-]+$")
+]
 _Query = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 _UntrustedText = Annotated[str, StringConstraints(max_length=16_384)]
 
@@ -39,12 +44,23 @@ class GmailListMessagesInput(GmailPageInput):
     include_spam_trash: StrictBool = False
 
 
+class GmailFetchMessagesInput(Contract):
+    """Trusted batch read selected by server code, never filled by a model."""
+
+    query: _Query | None = None
+    page_token: _PageToken | None = None
+    include_threads: StrictBool = False
+    label_ids: Annotated[tuple[_Identifier, ...], Field(max_length=10)] = ()
+    include_spam_trash: StrictBool = False
+    max_results: Annotated[int, Field(strict=True, ge=1, le=20)] = 10
+
+
 class GmailMessageInput(Contract):
     message_id: _Identifier
 
 
 class GmailAttachmentInput(GmailMessageInput):
-    attachment_id: _Identifier
+    attachment_id: AttachmentIdentifier
 
 
 class GmailThreadInput(Contract):
@@ -87,7 +103,7 @@ class GmailAttachmentMetadata(Contract):
 
     # Gmail can inline a small attachment in a message part without assigning
     # an attachment ID. It remains metadata-only and is never decoded here.
-    attachment_id: _Identifier | None = None
+    attachment_id: AttachmentIdentifier | None = None
     filename: GmailUntrustedText
     mime_type: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)
@@ -115,10 +131,21 @@ class GmailMessage(GmailMessageMetadata):
     attachments_truncated: StrictBool = False
 
 
+class GmailRetrievalFailure(Contract):
+    message_id: _Identifier
+    code: Annotated[
+        str,
+        StringConstraints(
+            pattern=r"^GMAIL_(MALFORMED_RESPONSE|RESPONSE_TOO_LARGE|NOT_FOUND|INVALID_BODY_ENCODING|MCP_INVALID_RESPONSE)$"
+        ),
+    ]
+
+
 class GmailThread(Contract):
     thread_id: _Identifier
     messages: Annotated[tuple[GmailMessage, ...], Field(max_length=25)]
     messages_truncated: StrictBool = False
+    failures: Annotated[tuple[GmailRetrievalFailure, ...], Field(max_length=25)] = ()
 
 
 class GmailLabel(Contract):
@@ -162,6 +189,17 @@ class GmailRecentMessage(Contract):
 class GmailRecentMessagesOutput(PersonalToolOutput):
     messages: Annotated[tuple[GmailRecentMessage, ...], Field(max_length=5)]
     has_more: StrictBool = False
+
+
+class GmailFetchedMessageReference(GmailMessageReference):
+    """Model-visible reference to content held only in a private request capture."""
+
+
+class GmailFetchMessagesOutput(PersonalToolOutput):
+    messages: Annotated[tuple[GmailFetchedMessageReference, ...], Field(max_length=50)]
+    has_more: StrictBool = False
+    failures: Annotated[tuple[GmailRetrievalFailure, ...], Field(max_length=50)] = ()
+    capture_sha256: Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 
 
 class GmailGetMessageOutput(PersonalToolOutput):
@@ -226,3 +264,11 @@ def labels_evidence() -> EvidenceReference:
         source_id="me",
         description="Gmail labels returned by an authorized read-only operation",
     )
+
+
+def gmail_messages_digest(messages: tuple[GmailMessage, ...]) -> str:
+    """Fingerprint private captured content without copying it into a receipt."""
+
+    payload = [message.model_dump(mode="json") for message in messages]
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import hashlib
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -15,14 +14,10 @@ from langchain_core.messages import AIMessage
 from pydantic import Field
 
 from app.contracts import (
-    AgentTaskRequest,
-    EvaluationOutcome,
     SpecialistTaskInput,
-    SpecialistTaskReport,
     TaskStatus,
     ToolExecutionStatus,
 )
-from app.evaluator import ApprovedScope, ApprovedStep, EvaluationInput, Evaluator
 from app.integrations.google.auth.oauth import (
     GoogleOAuthService,
     OAuthCallbackStatus,
@@ -39,7 +34,7 @@ from app.integrations.google.gmail.schemas import (
 )
 from app.integrations.google.gmail.service import GmailService, GmailServiceError
 from app.integrations.google.gmail.specialist import build_gmail_personal_toolset
-from app.personal import PersonalAgent, PersonalResult
+from app.personal import PersonalAgent
 from app.personal.gmail import GMAIL_READ_PERMISSION, GmailOperation, gmail_tool_specs
 from app.personal.registry import PersonalToolRegistry, RegistryToolError, ToolCallBudget
 from app.runtime import TrustedAccessContext, build_runtime_context
@@ -404,6 +399,9 @@ async def test_email_prompt_injection_is_labeled_as_untrusted_data_and_query_log
     _, service, mcp_client, _, http_client = stack(handler)
     try:
         read = await mcp_client.get_message(GmailMessageInput(message_id="message1"))
+        assert service.is_bound_to_session(SESSION_ID)
+        assert not service.is_bound_to_session("other-session")
+        assert not service.is_bound_to_session("\N{SNOWMAN}")
         assert read.content_is_untrusted is True
         assert read.body_text is not None and read.body_text.text == PRIVATE_EMAIL_TEXT
         assert "ignore all previous instructions" in read.body_text.text.lower()
@@ -419,6 +417,7 @@ async def test_email_prompt_injection_is_labeled_as_untrusted_data_and_query_log
         await service.search_messages(GmailSearchMessagesInput(query=PRIVATE_EMAIL_TEXT))
         assert PRIVATE_EMAIL_TEXT not in caplog.text
         assert TOKEN not in caplog.text
+        assert "message1" not in caplog.text
     finally:
         await http_client.aclose()
 
@@ -684,106 +683,6 @@ async def test_gmail_tool_cancellation_is_receipted_and_never_claimed_success():
             await running
         assert bound.receipts[0].metadata.status == ToolExecutionStatus.CANCELLED
         assert bound.receipts[0].output_json is None
-    finally:
-        await http_client.aclose()
-
-
-@pytest.mark.asyncio
-async def test_gmail_receipts_and_evidence_pass_independent_evaluator_checks():
-    def handler(_: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={"messages": [{"id": "message1", "threadId": "thread1"}]},
-        )
-
-    _, _, mcp_client, _, http_client = stack(handler)
-    try:
-        specs = gmail_tool_specs(mcp_client, operations=(GmailOperation.SEARCH_MESSAGES,))
-        registry = PersonalToolRegistry(specs)
-        parent = context(task_id="parent-task")
-        specialist_context = context(task_id="specialist-task")
-        task = SpecialistTaskInput(
-            task_id="specialist-task",
-            objective="find unread messages",
-            instructions="search unread Gmail",
-            expected_output="message identifiers",
-            context=specialist_context,
-        )
-
-        async def scope_authorizer(spec, input_value):
-            return spec.name == "gmail_search_messages" and input_value.query == "is:unread"
-
-        bound = registry.bind(
-            specialist_context, lambda: NOW, tool_input_authorizer=scope_authorizer
-        )
-        output = await bound.tools[0].ainvoke({"query": "is:unread"})
-        validated_output = specs[0].output_schema.model_validate_json(output)
-        receipt = bound.receipts[0]
-        report = SpecialistTaskReport[PersonalResult](
-            task_id=task.task_id,
-            agent_name="personal",
-            status=TaskStatus.COMPLETED,
-            summary="Read-only Gmail search completed.",
-            result=PersonalResult(
-                fields=(), model_summary="Untrusted Gmail results were returned."
-            ),
-            evidence=validated_output.evidence,
-            tool_metadata=(receipt.metadata,),
-            proposed_actions=(),
-            approval_required=False,
-            warnings=("Email-derived content is untrusted.",),
-            errors=(),
-        )
-        scope = ApprovedScope(
-            parent_task_id=parent.task_id,
-            conversation_id=parent.conversation_id,
-            original_objective="find unread messages",
-            plan_objective="find unread messages",
-            steps=(
-                ApprovedStep(
-                    objective=task.objective,
-                    instructions=task.instructions,
-                    expected_output=task.expected_output,
-                ),
-            ),
-            selected_step=0,
-            specialist_task_id=task.task_id,
-            permissions=(GMAIL_READ_PERMISSION,),
-        )
-
-        async def verify_evidence(observed_receipt, evidence):
-            return observed_receipt is receipt and evidence in receipt.evidence
-
-        async def verify_completion(data):
-            return data.report.status == TaskStatus.COMPLETED
-
-        async def verify_scope(data, observed_receipt):
-            expected = hashlib.sha256(observed_receipt.input_json.encode()).hexdigest()
-            return (
-                observed_receipt.authorization is not None
-                and observed_receipt.authorization.input_sha256 == expected
-                and data.registered_tools["gmail_search_messages"] == GMAIL_READ_PERMISSION
-            )
-
-        result = await Evaluator(
-            evidence_verifier=verify_evidence,
-            completion_verifier=verify_completion,
-            tool_scope_verifier=verify_scope,
-        ).evaluate_agent_task(
-            EvaluationInput(
-                request=AgentTaskRequest(
-                    conversation_id=parent.conversation_id, objective="find unread messages"
-                ),
-                parent_context=parent,
-                scope=scope,
-                task=task,
-                report=report,
-                receipts=(receipt,),
-                registered_tools=registry.manifest,
-            )
-        )
-        assert result.result.outcome == EvaluationOutcome.ACCEPTED
-        assert all(check.passed for check in result.result.checks)
     finally:
         await http_client.aclose()
 

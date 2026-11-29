@@ -1,17 +1,68 @@
 """Exercise untrusted Gmail HTML through the actual bounded parser."""
 
 import base64
+from datetime import UTC, datetime
 
 import httpx
 import pytest
 
+from app.attachment_download import download_selected_attachment
 from app.email_workspace import EmailSelections, _message
 from app.integrations.google.gmail.client import GmailApiClient, GmailApiError, _parse_message
 from app.integrations.google.gmail.schemas import GmailAttachmentInput
+from app.personal.registry import RegistryToolError
 
 
 def encoded(text: str) -> str:
     return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+
+
+@pytest.mark.asyncio
+async def test_attachment_download_requires_live_session_bound_capability():
+    now = [1.0]
+    selections = EmailSelections(clock=lambda: now[0])
+    token = selections.issue("session", "conversation", ("message1",), {"message1": ("file1",)})
+    assert token is not None
+    request = GmailAttachmentInput(message_id="message1", attachment_id="file1")
+
+    class FakeService:
+        calls = 0
+        expire_after_fetch = False
+        bound_session = "session"
+
+        def is_bound_to_session(self, value):
+            return value == self.bound_session
+
+        async def get_attachment_bytes(self, value):
+            self.calls += 1
+            assert value == request
+            if self.expire_after_fetch:
+                now[0] += 301
+            return b"fixture attachment"
+
+    service = FakeService()
+    args = {
+        "service": service,
+        "selections": selections,
+        "session": "session",
+        "conversation": "conversation",
+        "token": token,
+        "request": request,
+        "clock": lambda: datetime(2026, 11, 24, tzinfo=UTC),
+        "timezone": "Asia/Karachi",
+    }
+    with pytest.raises(RegistryToolError, match="SCOPE_DENIED"):
+        await download_selected_attachment(**{**args, "session": "other-session"})
+    assert service.calls == 0
+    service.bound_session = "other-session"
+    with pytest.raises(RegistryToolError, match="SCOPE_DENIED"):
+        await download_selected_attachment(**args)
+    assert service.calls == 0
+    service.bound_session = "session"
+    assert await download_selected_attachment(**args) == b"fixture attachment"
+    service.expire_after_fetch = True
+    with pytest.raises(RegistryToolError, match="RECEIPT_INVALID"):
+        await download_selected_attachment(**args)
 
 
 def test_nested_alternative_keeps_safe_formatting_without_active_content():

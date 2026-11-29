@@ -15,11 +15,57 @@
 **Model Strategy:** Hybrid cloud/local, currently configured cloud models
 **Current Milestone:** Milestone 1 – Supervisor and Personal Agent
 **Latest Implemented Phase:** Phase 1.10 – Integration and Acceptance
-**Current Status:** Implementation resumed and completed; full human acceptance remains outstanding.
+**Current Status:** Remediation and live acceptance are in progress.
 
 ---
 
 ## Current architecture override — Phase 1.12 remediation
+
+Places chat update (29 November 2026): Places results, maps, alternatives and
+selected-place actions now render inside each chat response. The separate Places
+navigation and search form are removed. Reuse the existing Maps loader, Map ID,
+Advanced Markers and five read-only MCP tools. New nearby requests check browser
+permission, explain precise-location sharing before a native prompt, and obtain
+a fresh one-shot reading when granted. Related follow-ups may reuse their bounded
+server-owned search context; explicit localities override device bias. Coordinates
+remain process-local, never browser storage or model authority. Result capabilities
+expire after five minutes; revoking the associated device location clears that
+conversation's Places context. Details/hours/photos use authorized receipt
+projections; model output cannot choose another selected destination. Closest and
+directions are derived from stored observations, with no claimed new tool execution.
+Distances are straight-line; directions open an official Google Maps URL. No Routes
+API or review-text integration is added. Real Google search/map/photo tests and the
+user's real-device location check passed; see `docs/places-inline-chat.md` for the
+remaining acceptance details. This remains Milestone 1 remediation.
+
+Gmail retrieval update (27 November 2026): attachment IDs use a dedicated
+bounded contract (4096 characters), distinct from message/thread IDs. A real
+404-character attachment ID reproduced the previous malformed-response failure.
+Only observed inline text-body references may be fetched automatically; named
+attachments still require explicit capability-authorized download. Preserve
+valid partial retrieval with typed failures, and never mark an all-failed batch
+completed. See `docs/gmail-malformed-response.md` for live evidence and acceptance.
+
+Gmail persistence update (27 November 2026): the user explicitly authorized
+native macOS Keychain storage for Gmail refresh credentials. This is a narrow
+exception to the historical Milestone 4 persistence prohibition below. Use the
+injected `GmailCredentialStore` and explicitly verified native Keychain backend;
+never fall back to plaintext or claim successful persistence after a storage
+failure. Verify mailbox identity, bind the record to its authorizing browser,
+serialize refresh/disconnect operations, and commit token rotations before
+returning access. Access tokens remain in memory. Preserve the persistent
+HttpOnly Gmail owner cookie when other OAuth routes reuse that session.
+Calendar/Documents credentials and OAuth request states remain memory-only.
+No database, conversation persistence, or Milestone 2 work is authorized.
+See `docs/gmail-keychain.md` for native verification and remaining live acceptance.
+
+Gmail chat update (26 November 2026): the latest user request supersedes the
+historical separate Email workspace presentation. Returned Gmail messages render
+inline in chat; opening already returned content requires no agent invocation.
+The dashboard no longer renders the TODO list. Backend planning, permissions,
+receipt provenance, and budgets remain enforced. Gmail MCP operation events feed
+the compact chat activity display. See `docs/gmail-chat-remediation.md` for the
+implemented scope and outstanding secure-storage/live-acceptance requirements.
 
 The current user-approved architecture supersedes any evaluator-gated execution,
 evaluation-driven revision, or evaluator-verified-result requirement elsewhere
@@ -37,10 +83,19 @@ Receipts describe tool observations, not independent proof that provider data
 is factually correct. Cancellation cannot reverse an already executed action.
 
 An explicit nearby request triggers the native browser location permission
-flow. Task-scoped coordinates travel in the authenticated request body, not a
-URL; do not persist or log them. If permission is denied or location unavailable,
-offer retry and manual city, neighborhood or address entry without inventing a
-device location. The map marks current location separately from businesses.
+flow. Approved coordinates travel in the authenticated request body, not a
+URL, and may be retained only in a bounded process-local capability for the
+current browser session. The browser stores only the opaque, conversation-bound
+capability token; coordinates must not enter browser storage, logs, prompts, or
+durable storage. Refreshing location rotates the capability, forgetting it
+revokes the server entry, and backend restart clears every entry. A manually
+entered city, neighborhood, or address is a one-search override and must not
+replace the saved device location. If permission is denied or location unavailable,
+offer retry and manual entry without inventing a device location. The map marks
+current location separately from businesses. If a backend restart invalidates an
+opaque location capability during the same explicit nearby request, the browser
+may obtain one fresh location reading and retry exactly once; it must not replay
+other requests or loop.
 Selected-place follow-ups use a short-lived server-issued capability and a new
 authorized task; model-proposed place identifiers or coordinates are not trust
 sources. Progress must reflect actual client or server events and exclude private
@@ -112,7 +167,7 @@ The following represents the reported implementation status, not permission to a
 | Phase | Capability | Status |
 |---|---|---|
 | 0 | Project foundation | Implemented |
-| 1.1–1.4 | Agent contracts, Supervisor, Personal Agent, Evaluator | Implemented |
+| 1.1–1.4 | Agent contracts, Supervisor, Personal Agent; historical evaluation contracts | Implemented; evaluator runtime retired |
 | 1.5 | Google OAuth foundation | Implemented |
 | 1.6 | Gmail MCP | Implemented |
 | 1.7 | Calendar MCP | Implemented |
@@ -135,12 +190,12 @@ The acceptance audit identified the following gaps; Phase 1.11 remediation is in
 
 - Casual conversation no longer renders workflow panels, and the dashboard has a bounded conversation history.
 - Selected places receive short-lived server-issued capabilities for scoped follow-ups; live end-to-end verification remains outstanding.
-- Accepted Gmail, Calendar and Documents observations can be projected from checked receipts. Inbox listing currently returns IDs, not sender and subject metadata; thread output consists of excerpts rather than a generated summary.
+- Gmail, Calendar and Documents observations can be projected from checked receipts. Gmail search/list requests retrieve up to 10 bounded full messages by default (maximum 20) into a private request-local workspace capture. Selected-message follow-ups use the same private-capture boundary; model-visible tool output and receipts retain only resource references and a digest. Chat receives a concise projection rather than full bodies.
 - The Documents authorization detector recognizes the service's missing-grant code; live reconnection remains untested.
 - Place markers and cards are synchronized in the UI, and empty results have a message. Live Maps verification remains outstanding.
 - The UI no longer automatically fetches details, hours or photos through direct Places endpoints. Follow-up hours and details use the authorized workflow; photo display through that workflow remains outstanding.
 - Private receipts identify authorized tool observations; they do not independently corroborate Google data or guarantee semantic correctness.
-- Prior conversation is bounded and truncated to the API limit; OAuth navigation retains the pending prompt but not the whole conversation.
+- Prior conversation is bounded and truncated to the API limit. Gmail OAuth retains the pending prompt, bounded request history and selection capability server-side for one callback-bound resumption; other integrations retain the prompt for explicit retry.
 
 Do not mark Milestone 1 accepted until its actual acceptance criteria pass.
 
@@ -161,8 +216,8 @@ The Supervisor is responsible for:
 - Creating task plans for complex requests.
 - Delegating work.
 - Receiving structured specialist reports.
-- Evaluating completed work.
-- Managing revisions.
+- Validating structured reports and receipt provenance.
+- Handling follow-up requests and failures.
 - Enforcing approval boundaries.
 - Producing the final response.
 
@@ -296,8 +351,8 @@ Requirements:
 6. Invoke the appropriate specialist.
 7. Execute approved tools.
 8. Validate results.
-9. Run independent evaluation.
-10. Return a natural response with verified evidence.
+9. Validate authorized tool observations and receipt provenance.
+10. Return a natural response grounded in those observations.
 
 Simple requests should not be unnecessarily over-planned.
 
@@ -326,7 +381,8 @@ After authorization:
 
 - Return the browser to the dashboard.
 - Preserve the pending user request.
-- Allow the user to review and retry the request.
+- Automatically resume a read-only Gmail request once after a verified Gmail callback. Bind it to the browser session and OAuth state, expire it, and atomically consume it before execution. Recheck scopes, selection capabilities and normal workflow permissions when resuming.
+- Other integrations retain review and explicit retry. Failed or expired Gmail resumptions also offer explicit retry.
 - Do not silently execute a consequential action.
 
 Supported integrations:
@@ -407,7 +463,7 @@ Architecture:
 ```text
 Google APIs → Google Integration Services → MCP Servers
 → Personal Agent MCP Client → Personal Agent → Supervisor Tool
-→ Supervisor Evaluator → Next.js Interface
+→ Supervisor → Next.js Interface
 ```
 
 Google SDK calls must not be embedded directly in agent prompts.
@@ -439,8 +495,11 @@ Target MCP tools include:
 - `download_email_attachment`
 
 The current Gmail implementation provides search, message and thread reads,
-labels and attachment metadata. Attachment downloading, categorisation and
-thread summarisation are not established by the current implementation.
+labels, attachment metadata, bounded full-message workspace retrieval, and
+explicit capability-authorized attachment downloads. Trusted parsing maps
+natural sender phrases to Gmail `from:` filters and explicit recipient phrases
+to `to:` filters without allowing a model to widen the query. Categorisation and
+generated thread summarisation are not established by the current implementation.
 
 Categories:
 
@@ -618,7 +677,8 @@ Use incremental OAuth authorisation.
 
 Do not request future write scopes prematurely.
 
-Persistent encrypted token storage remains deferred until Milestone 4.
+General persistent encrypted token storage remains deferred until Milestone 4;
+the explicitly authorized Gmail macOS Keychain exception is described above.
 
 ## OAuth security
 
@@ -675,43 +735,22 @@ Preserve:
 - Frozen input scope.
 - Shared workflow budgets.
 - Private execution receipts.
-- Independent evidence verification.
-- Revision boundaries.
+- Evidence and receipt provenance.
+- Human approval for consequential actions.
 
 Never rely solely on model prompts for authorisation.
 
 ---
 
-# 9. Supervisor Evaluator
+# 9. Result validation
 
-Every completed specialist task must be evaluated.
-
-Evaluation criteria:
-
-- Task completion.
-- Correctness.
-- Evidence quality.
-- Schema validity.
-- Tool execution success.
-- Policy compliance.
-- Completeness.
-- User intent satisfaction.
-
-The evaluator must:
-
-1. Validate structured reports.
-2. Verify required evidence.
-3. Check tool execution.
-4. Inspect warnings and errors.
-5. Validate permissions.
-6. Check the original user objective.
-7. Return a structured evaluation.
-
-Never accept unsupported claims simply because a specialist reports success.
-
-Keep deterministic validation wherever possible.
-
-Maintain regression tests.
+The Supervisor delegates through the Personal Agent tool without an evaluator
+gate or evaluator-driven revision loop. Trusted server code validates task
+identity, permissions, scope, status and private receipt provenance before
+projecting observations. The Supervisor must not present unsupported claims
+as facts; a receipt records what the authorized tool returned, rather than
+independent confirmation of an external provider's data. Maintain regression
+tests for these deterministic boundaries.
 
 ---
 
@@ -773,7 +812,7 @@ The chat UI must support:
 - Structured specialist execution results.
 - TODO/task progress when an actual plan exists.
 - Tool execution status.
-- Evaluator-verified evidence.
+- Evidence from authorized tool observations.
 
 Never show fake execution progress.
 
@@ -786,7 +825,7 @@ The dashboard should render:
 - Safe final workflow status.
 - TODO progress.
 - Tool statuses.
-- Evaluator-verified evidence only.
+- Evidence derived from authorized tool observations only.
 - Integration connection states.
 - Relevant Places results.
 - Clear errors and retry opportunities.
@@ -836,7 +875,7 @@ When an integration is disconnected:
 - Open the trusted authorisation flow.
 - Preserve the original request.
 - Return to the dashboard after authorisation.
-- Allow explicit retry.
+- Resume Gmail reads once through the server-owned pending request; retain explicit retry for failed/expired resumptions and for other integrations.
 
 Do not silently lose the user's pending request.
 
@@ -867,13 +906,17 @@ result; mobile layouts show one workspace at a time with an explicit route
 back to the conversation.
 
 The Email workspace accepts a bounded, validated frontend projection derived
-only from an accepted evaluator run and private verified receipts. Null means
+only from authorized observations and private receipts. Null means
 the provider did not return a field; it must never be rendered as fabricated
 content. Email selections require a short-lived server-owned capability bound
 to the browser OAuth session, conversation, and observed message identifiers.
 
 The Places workspace uses the accepted map projection as the sole source of
 cards and map markers. Card and Advanced Marker selection remain synchronized.
+Search results use numbered Advanced Markers; the device marker remains visually
+distinct. Generic category searches may use Nearby Search with a 5 km trusted
+restriction, while named businesses and arbitrary terms use Text Search with a
+5 km bias when a saved device location is available.
 For a nearby follow-up around a selected place, the server obtains coordinates
 only from the short-lived selected-place capability; client or model supplied
 coordinates cannot replace them. A UI anchor marker may render only that
@@ -963,7 +1006,7 @@ Also run:
 - Places permission tests.
 - Supervisor conversational-path tests.
 - Supervisor actionable-request tests.
-- Evaluator acceptance and rejection tests.
+- Authorized workflow and receipt provenance tests.
 
 ## Required conversation regression tests
 
@@ -980,7 +1023,7 @@ Test at minimum:
 9. Failed Places request → safe error.
 10. Successful Places request → verified results and inline UI.
 11. Follow-up request → preserve available conversation context.
-12. Evaluator rejection → no false success.
+12. Authorization or specialist failure → no false success.
 
 ## Manual browser acceptance
 
@@ -1046,9 +1089,9 @@ Completed.
 ## Milestone 1 — Supervisor and Personal Agent
 
 ### Phase 1.1–1.4
-Agent contracts, Supervisor, Personal Agent and Evaluator.
+Agent contracts, Supervisor, Personal Agent and historical evaluation contracts.
 
-Implemented.
+Implemented; the evaluator is not part of the current execution runtime.
 
 ### Phase 1.5
 Google OAuth.
@@ -1193,7 +1236,7 @@ Codex must not begin Milestones 2–7 unless explicitly authorised and all prede
 
 Do not silently expand scope.
 
-Do not introduce PostgreSQL, Qdrant, persistent encrypted storage or RAG before Milestone 4.
+Do not introduce PostgreSQL, Qdrant, general persistent encrypted storage or RAG before Milestone 4. The approved Gmail-only native Keychain store is the sole current storage exception.
 
 Do not implement local PDF/DOCX/OCR without explicit scope approval.
 
@@ -1218,6 +1261,15 @@ If a requirement cannot be completed within the current milestone, document the 
 
 ## Remediation status — 21 November 2026
 
+On 24 November 2026 an isolated Chrome run at the configured local origin
+showed Google's `BillingNotEnabledMapError` at desktop, tablet and mobile
+widths. A nearby request with simulated, browser-authorized device coordinates
+reached the authorized Places tool; Google Places returned HTTP 403 and the
+workflow reported failure without results. The precise cause of that Places
+403 remains unconfirmed. Live markers and selected-place follow-up therefore
+remain unaccepted. The in-memory TODO tracker now uses authorized receipt
+provenance; see `docs/supervisor-planning.md` for its execution boundaries.
+
 The Places workspace now mounts its Google map before search results exist,
 with a Karachi fallback center that does not request location permission. The
 Maps core library supplies `LatLngBounds`; Google authentication failures
@@ -1238,8 +1290,9 @@ recheck when the window regains focus or browser connectivity. Gmail list
 responses are condensed in the conversation while the accepted structured
 result remains in the Email workspace. Sanitized HTML renders in a sandboxed,
 network-blocked iframe; message content is bounded and truncation is signalled.
-Live OAuth/Gmail acceptance, evaluated attachment download, and selected-email
-summaries remain outstanding. A POST event stream now carries fixed, non-sensitive
+Live OAuth/Gmail acceptance and attachment-download browser acceptance remain
+outstanding. Selected-email chat uses a bounded Gmail snippet and keeps the full
+available body in the Email workspace. A POST event stream now carries fixed, non-sensitive
 observed workflow and tool events; terminal status is emitted after the final
 response is known. Browser-to-proxy cancellation and live integration activity
 still require end-to-end acceptance. Calendar and Documents workspace projections
@@ -1249,6 +1302,6 @@ remain outstanding. Do not treat these outstanding items as completed.
 
 A user should be able to say hello and receive a natural greeting, ask a question and receive an answer, or request an action and have Igris execute it through the correct specialist.
 
-Every tool must enforce permissions. Every important result must be verified. Every consequential action must have an appropriate human approval boundary.
+Every tool must enforce permissions. Important results must have checked provenance and be presented truthfully. Every consequential action must have an appropriate human approval boundary.
 
 Build incrementally. Measure reliability. Never sacrifice security for autonomy.

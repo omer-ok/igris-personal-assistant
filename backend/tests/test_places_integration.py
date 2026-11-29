@@ -1,7 +1,6 @@
 """Deterministic Phase 1.9 Places tests; all provider calls use MockTransport."""
 
 import asyncio
-import hashlib
 import json
 import logging
 from datetime import UTC, datetime, timedelta
@@ -11,14 +10,6 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from app.config import Settings
-from app.contracts import (
-    AgentTaskRequest,
-    EvaluationOutcome,
-    SpecialistTaskInput,
-    SpecialistTaskReport,
-    TaskStatus,
-)
-from app.evaluator import ApprovedScope, ApprovedStep, EvaluationInput, Evaluator
 from app.integrations.google.places.client import (
     DETAILS_FIELD_MASK,
     HOURS_FIELD_MASK,
@@ -37,7 +28,6 @@ from app.integrations.google.places.schemas import (
 )
 from app.integrations.google.places.service import PlacesService, PlacesServiceError
 from app.main import create_app
-from app.personal import PersonalResult
 from app.personal.places import PLACES_SEARCH_PERMISSION, PlacesOperation, places_tool_specs
 from app.personal.registry import PersonalToolRegistry, RegistryToolError, ToolCallBudget
 from app.runtime import TrustedAccessContext, build_runtime_context
@@ -411,80 +401,14 @@ async def test_concurrency_mcp_tools_permissions_scope_budget_receipts_and_evalu
         output = specs[0].output_schema.model_validate_json(
             next(value for value in outcomes if isinstance(value, str))
         )
-        parent = context(task_id="parent", permissions=(PLACES_SEARCH_PERMISSION,))
-        specialist = context(task_id="specialist", permissions=(PLACES_SEARCH_PERMISSION,))
-        task = SpecialistTaskInput(
-            task_id="specialist",
-            objective="find cafe",
-            instructions="find cafe",
-            expected_output="place",
-            context=specialist,
-        )
-        report = SpecialistTaskReport[PersonalResult](
-            task_id="specialist",
-            agent_name="personal",
-            status=TaskStatus.COMPLETED,
-            summary="Completed",
-            result=PersonalResult(fields=(), model_summary="Place observed."),
-            evidence=output.evidence,
-            tool_metadata=(receipt.metadata,),
-            proposed_actions=(),
-            approval_required=False,
-            warnings=("External content is untrusted.",),
-            errors=(),
-        )
-        scope = ApprovedScope(
-            parent_task_id="parent",
-            conversation_id=parent.conversation_id,
-            original_objective="find cafe",
-            plan_objective="find cafe",
-            steps=(
-                ApprovedStep(
-                    objective="find cafe", instructions="find cafe", expected_output="place"
-                ),
-            ),
-            selected_step=0,
-            specialist_task_id="specialist",
-            permissions=(PLACES_SEARCH_PERMISSION,),
-        )
-
-        async def verify_evidence(observed, evidence):
-            return observed is receipt and evidence in receipt.evidence
-
-        async def verify_scope(_, observed):
-            return (
-                observed.authorization is not None
-                and observed.authorization.input_sha256
-                == hashlib.sha256(observed.input_json.encode()).hexdigest()
-            )
-
-        async def verify_completion(data):
-            return data.report.status == TaskStatus.COMPLETED
-
-        evaluation = await Evaluator(
-            evidence_verifier=verify_evidence,
-            completion_verifier=verify_completion,
-            tool_scope_verifier=verify_scope,
-        ).evaluate_agent_task(
-            EvaluationInput(
-                request=AgentTaskRequest(
-                    conversation_id=parent.conversation_id, objective="find cafe"
-                ),
-                parent_context=parent,
-                scope=scope,
-                task=task,
-                report=report,
-                receipts=(receipt,),
-                registered_tools=registry.manifest,
-            )
-        )
-        assert evaluation.result.outcome == EvaluationOutcome.ACCEPTED
+        assert output.evidence == receipt.evidence
+        assert receipt.authorization is not None and receipt.authorization.authorized
     finally:
         await http_client.aclose()
 
 
 @pytest.mark.asyncio
-async def test_nearby_tool_replaces_model_arguments_with_one_explicit_trusted_location():
+async def test_nearby_tool_uses_only_the_explicit_trusted_location():
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -513,16 +437,12 @@ async def test_nearby_tool_replaces_model_arguments_with_one_explicit_trusted_lo
         tools = PersonalToolRegistry(specs).bind(
             runtime, lambda: NOW, tool_input_authorizer=exact_scope
         )
-        # These valid but different arguments are model-controlled and must not
-        # become the actual provider request.
-        await tools.tools[0].ainvoke(
-            {
-                "center": {"latitude": 0, "longitude": 0},
-                "radius_meters": 50_000,
-                "included_types": ["restaurant"],
-                "max_results": 20,
-            }
-        )
+        assert tools.tools[0].args == {}
+        # Model-proposed coordinates cannot enter the authorized task.
+        with pytest.raises(RegistryToolError, match="INVALID_INPUT"):
+            await tools.tools[0].ainvoke({"center": {"latitude": 0, "longitude": 0}})
+        assert requests == []
+        await tools.tools[0].ainvoke({})
         body = json.loads(requests[0].content)
         assert body["locationRestriction"]["circle"]["center"] == {
             "latitude": 24.86,
@@ -530,8 +450,9 @@ async def test_nearby_tool_replaces_model_arguments_with_one_explicit_trusted_lo
         }
         assert body["locationRestriction"]["circle"]["radius"] == 2_000
         assert body["includedTypes"] == ["cafe"]
-        receipt = tools.receipts[0]
+        receipt = tools.receipts[-1]
         assert receipt.authorization is not None and receipt.authorization.authorized is True
+        assert PlaceNearbySearchInput.model_validate_json(receipt.input_json) == trusted
     finally:
         await http_client.aclose()
 

@@ -1,5 +1,9 @@
 /** Fixed OAuth notices: query strings and provider errors are never rendered directly. */
 const ERROR_MESSAGES: Record<string, string> = {
+  GMAIL_STORAGE_UNAVAILABLE: "Gmail could not save its connection in macOS Keychain. Unlock the login Keychain, allow Igris access, and retry.",
+  GMAIL_REFRESH_TOKEN_MISSING: "Google did not provide offline Gmail access. Reconnect and grant consent; persistent access was not established.",
+  GMAIL_ACCOUNT_SESSION_MISMATCH: "Gmail is connected in another browser session. Disconnect it from that browser first.",
+  GMAIL_IDENTITY_UNAVAILABLE: "Gmail account identity could not be verified. Please retry connecting.",
   GOOGLE_ACCESS_DENIED: "Google authorization was denied. You can try connecting again when ready.",
   OAUTH_STATE_MISMATCH: "The authorization session could not be verified. Start the connection again.",
   OAUTH_STATE_EXPIRED: "The authorization session expired. Start the connection again.",

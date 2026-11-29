@@ -61,3 +61,12 @@ test("validates attachment metadata without accepting provider tokens", () => {
   assert.equal(isEmailWorkspaceResult(result), true);
   assert.equal(isEmailWorkspaceResult({ messages: [{ ...message(1), attachments: [{ filename: "a", mime_type: "text/plain", size_bytes: -1 }] }], has_more: false }), false);
 });
+
+test("accepts long Gmail attachment IDs and reports bounded partial retrieval", () => {
+  const attachment = { attachment_id: "a".repeat(404), filename: "fixture.pdf", mime_type: "application/pdf", size_bytes: 10 };
+  const result = { messages: [{ ...message(1), attachments: [attachment] }], has_more: false,
+    failures: [{ message_id: "message_2", code: "GMAIL_MALFORMED_RESPONSE" }] };
+  assert.equal(isEmailWorkspaceResult(result), true);
+  assert.equal(isEmailWorkspaceResult({ ...result, failures: [{ message_id: "message_2", code: "raw private provider details" }] }), false);
+  assert.equal(isEmailWorkspaceResult({ ...result, messages: [{ ...message(1), attachments: [{ ...attachment, attachment_id: "a".repeat(4097) }] }] }), false);
+});

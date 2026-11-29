@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from threading import Lock
 
 from app.integrations.google.places.schemas import PlaceCoordinate
+from app.places_chat import PlaceSearchContext
 
 
 class PlaceSelections:
@@ -22,6 +23,7 @@ class PlaceSelections:
         self._entries: OrderedDict[
             str, tuple[str, frozenset[str], dict[str, tuple[float, float]], dict[str, str], float]
         ] = OrderedDict()
+        self._contexts: dict[str, PlaceSearchContext] = {}
 
     def issue(
         self,
@@ -29,6 +31,7 @@ class PlaceSelections:
         place_ids: tuple[str, ...],
         coordinates: Mapping[str, PlaceCoordinate] | None = None,
         names: Mapping[str, str] | None = None,
+        context: PlaceSearchContext | None = None,
     ) -> str | None:
         if not place_ids:
             return None
@@ -37,7 +40,8 @@ class PlaceSelections:
         with self._lock:
             self._expire(now)
             while len(self._entries) >= 256:
-                self._entries.popitem(last=False)
+                removed, _ = self._entries.popitem(last=False)
+                self._contexts.pop(removed, None)
             places = frozenset(place_ids)
             observed = {
                 place_id: (coordinate.latitude, coordinate.longitude)
@@ -48,7 +52,34 @@ class PlaceSelections:
                 place_id: name for place_id, name in (names or {}).items() if place_id in places
             }
             self._entries[token] = (conversation_id, places, observed, labels, now + 300)
+            if context is not None:
+                self._contexts[token] = context
         return token
+
+    def context(self, token: str, conversation_id: str) -> PlaceSearchContext | None:
+        with self._lock:
+            self._expire(self._clock())
+            entry = self._entries.get(token)
+            if entry is None or entry[0] != conversation_id:
+                return None
+            context = self._contexts.get(token)
+            if context is None:
+                return None
+            return PlaceSearchContext(
+                context.result.model_copy(deep=True),
+                context.query,
+                context.origin.model_copy(deep=True) if context.origin else None,
+                context.origin_source,
+                context.seen_place_ids,
+            )
+
+    def revoke_conversation(self, conversation_id: str) -> None:
+        """Called only after a matching location capability has been revoked."""
+        with self._lock:
+            for token, entry in tuple(self._entries.items()):
+                if entry[0] == conversation_id:
+                    del self._entries[token]
+                    self._contexts.pop(token, None)
 
     def permits(self, token: str, conversation_id: str, place_id: str) -> bool:
         now = self._clock()
@@ -87,3 +118,4 @@ class PlaceSelections:
         for token, (_, _, _, _, expiry) in tuple(self._entries.items()):
             if expiry <= now:
                 del self._entries[token]
+                self._contexts.pop(token, None)

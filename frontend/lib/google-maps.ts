@@ -1,6 +1,6 @@
 type MapInstance = { fitBounds(bounds: unknown): void; setCenter(center: { lat: number; lng: number }): void; setZoom(zoom: number): void };
-type Listener = { remove(): void };
-type AdvancedMarker = { map: MapInstance | null; zIndex?: number; addListener(name: string, listener: () => void): Listener };
+type AdvancedMarker = { map: MapInstance | null; zIndex?: number; append(child: PinElement): void; addEventListener(name: "gmp-click", listener: () => void): void; removeEventListener(name: "gmp-click", listener: () => void): void };
+type PinElement = { background: string; borderColor: string; glyphColor: string; glyphText?: string; scale: number };
 type MapsApi = { maps: { Map: new (element: HTMLElement, options: Record<string, unknown>) => MapInstance; LatLngBounds: new () => { extend(value: { lat: number; lng: number }): void }; importLibrary(name: "maps" | "marker" | "core"): Promise<Record<string, unknown>> } };
 
 let loader: Promise<MapsApi> | null = null;
@@ -46,16 +46,22 @@ export async function loadGoogleMaps(apiKey: string): Promise<MapsApi> {
 }
 
 /** Reflect the same selected place in the imperative Maps marker layer. */
-export function setMarkerSelection(markers: Map<string, { marker: AdvancedMarker; pin: HTMLElement; anchor?: boolean }>, selectedId: string | null): void {
+export function setMarkerSelection(markers: Map<string, { marker: AdvancedMarker; pin: PinElement; anchor?: boolean }>, selectedId: string | null): void {
   for (const [id, entry] of markers) {
     if (entry.anchor) {
-      entry.pin.style.color = "#f4b66a";
+      entry.pin.background = "#f4b66a";
+      entry.pin.borderColor = "#8b5a22";
+      entry.pin.scale = 1.1;
       entry.marker.zIndex = 2;
     } else {
-      entry.pin.style.color = id === selectedId ? "#f4b66a" : "#5289ee";
+      const selected = id === selectedId;
+      entry.pin.background = selected ? "#f4b66a" : "#5289ee";
+      entry.pin.borderColor = selected ? "#8b5a22" : "#244b91";
+      entry.pin.glyphColor = "#ffffff";
+      entry.pin.scale = selected ? 1.25 : 1;
       entry.marker.zIndex = id === selectedId ? 1 : 0;
     }
   }
 }
 
-export type { AdvancedMarker, Listener, MapInstance, MapsApi };
+export type { AdvancedMarker, MapInstance, MapsApi, PinElement };

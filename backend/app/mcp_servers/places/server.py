@@ -46,6 +46,9 @@ def build_places_mcp_server(service: PlacesService) -> MCPServer:
     )
     async def search_places(
         query: str,
+        exclude_place_ids: list[str] | None = None,
+        open_now: bool = False,
+        rank_preference: str | None = None,
         location_bias: dict[str, object] | None = None,
         location_restriction: dict[str, object] | None = None,
         included_type: str | None = None,
@@ -58,6 +61,9 @@ def build_places_mcp_server(service: PlacesService) -> MCPServer:
                     PlaceTextSearchInput,
                     {
                         "query": query,
+                        "exclude_place_ids": tuple(exclude_place_ids or ()),
+                        "open_now": open_now,
+                        "rank_preference": rank_preference,
                         "location_bias": location_bias,
                         "location_restriction": location_restriction,
                         "included_type": included_type,
@@ -78,6 +84,7 @@ def build_places_mcp_server(service: PlacesService) -> MCPServer:
         center: dict[str, object],
         radius_meters: float,
         included_types: list[str],
+        exclude_place_ids: list[str] | None = None,
         excluded_types: list[str] | None = None,
         rank_preference: str = "POPULARITY",
         language_code: str | None = None,
@@ -89,6 +96,7 @@ def build_places_mcp_server(service: PlacesService) -> MCPServer:
                     PlaceNearbySearchInput,
                     {
                         "center": center,
+                        "exclude_place_ids": tuple(exclude_place_ids or ()),
                         "radius_meters": radius_meters,
                         "included_types": tuple(included_types),
                         "excluded_types": tuple(excluded_types or ()),

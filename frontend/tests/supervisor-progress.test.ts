@@ -12,7 +12,7 @@ test("renders pending, active, completed, blocked, and cancelled progress states
     todos: [
       { todo_id: "1", description: "Pending", status: "pending" },
       { todo_id: "2", description: "Active", status: "in_progress", specialist: "personal" },
-      { todo_id: "3", description: "Done", status: "completed", evaluation_outcome: "accepted" },
+      { todo_id: "3", description: "Done", status: "completed" },
       {
         todo_id: "4",
         description: "Blocked",
@@ -29,7 +29,7 @@ test("renders pending, active, completed, blocked, and cancelled progress states
   assert.deepEqual(view.rows.map((row) => row.label), [
     "Pending", "In progress", "Completed", "Blocked", "Cancelled",
   ]);
-  assert.equal(view.rows[2].evaluationLabel, "accepted");
+  assert.equal(view.detail, "1 of 5 steps completed.");
   assert.equal(view.rows[3].blocker?.message, "The operation is outside approved scope.");
 });
 

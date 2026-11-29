@@ -3,7 +3,6 @@ import type { SupervisorProgress, SupervisorTodo, TodoStatus } from "./contracts
 export type ProgressRow = SupervisorTodo & {
   label: string;
   tone: TodoStatus;
-  evaluationLabel: string | null;
 };
 
 export type SupervisorProgressView = {
@@ -22,13 +21,6 @@ const labels: Record<TodoStatus, string> = {
   cancelled: "Cancelled",
 };
 
-function evaluationLabel(value: SupervisorTodo): string | null {
-  if (!value.evaluation_outcome) return null;
-  return value.evaluation_outcome === "needs_human_approval"
-    ? "Human approval required"
-    : value.evaluation_outcome.replaceAll("_", " ");
-}
-
 /** Derive a safe, render-ready view from a validated backend projection. */
 export function buildSupervisorProgressView(progress: SupervisorProgress | null): SupervisorProgressView {
   if (!progress) {
@@ -45,16 +37,14 @@ export function buildSupervisorProgressView(progress: SupervisorProgress | null)
     ...todo,
     label: labels[todo.status],
     tone: todo.status,
-    evaluationLabel: evaluationLabel(todo),
   }));
   const active = rows.find((todo) => todo.status === "in_progress") ?? null;
-  const approvalRequired = progress.status === "needs_approval" ||
-    rows.some((todo) => todo.evaluation_outcome === "needs_human_approval");
+  const approvalRequired = progress.status === "needs_approval";
 
   return {
     heading: "Supervisor progress",
     detail: progress.tracking_enabled
-      ? `${rows.filter((todo) => todo.status === "completed").length} of ${rows.length} steps verified.`
+      ? `${rows.filter((todo) => todo.status === "completed").length} of ${rows.length} steps completed.`
       : "This request does not need a TODO list.",
     rows,
     activeTodoId: active?.todo_id ?? null,

@@ -34,6 +34,7 @@ from app.integrations.google.gmail.schemas import (
     GmailMessageMetadata,
     GmailMessagePage,
     GmailMessageReference,
+    GmailRetrievalFailure,
     GmailSearchMessagesInput,
     GmailThread,
     GmailThreadInput,
@@ -76,18 +77,20 @@ class GmailClientLimits(Contract):
 class GmailApiError(Exception):
     """A safe failure code; upstream bodies, headers, and tokens never escape."""
 
-    def __init__(self, code: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self, code: str, *, retryable: bool = False, field_path: str | None = None
+    ) -> None:
         self.code = code
         self.retryable = retryable
+        self.field_path = field_path
         super().__init__(code)
 
 
 class GmailHttpLogRedactionFilter(logging.Filter):
-    """Remove Gmail query strings from httpx access logs.
+    """Remove Gmail resource paths and queries from httpx access logs.
 
-    Gmail search terms and opaque page tokens can contain sensitive mailbox
-    data. httpx's default request log includes the full URL, so sanitize only
-    the fixed Gmail API origin while retaining method/path/status observability.
+    Gmail message, thread and attachment IDs, search terms and page tokens can
+    reveal mailbox data. Keep only the fixed origin, method and status.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -100,7 +103,7 @@ class GmailHttpLogRedactionFilter(logging.Filter):
         except ValueError:
             return True
         if parsed.scheme == "https" and parsed.netloc == "gmail.googleapis.com":
-            record.args = (*args[:1], f"{parsed.scheme}://{parsed.netloc}{parsed.path}", *args[2:])
+            record.args = (*args[:1], f"{parsed.scheme}://{parsed.netloc}/[redacted]", *args[2:])
         return True
 
 
@@ -284,10 +287,61 @@ class GmailApiClient:
             f"/messages/{_quote_identifier(request.message_id)}",
             {"format": "full"},
         )
+        incomplete = await self._resolve_external_bodies(access_token, payload, request.message_id)
         message = _parse_message(payload, include_body=True)
         if message.message_id != request.message_id:
             raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
-        return message
+        return message.model_copy(update={"body_truncated": True}) if incomplete else message
+
+    async def _resolve_external_bodies(self, token: str, payload: dict, message_id: str) -> bool:
+        # Only provider-observed text body references within the exact requested
+        # message may be read. Named/disposition attachments remain explicit downloads.
+        if not isinstance(payload, dict) or payload.get("id") != message_id:
+            raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path="id")
+        stack = [(payload.get("payload"), 0)]
+        count = fetched = 0
+        incomplete = False
+        while stack:
+            part, depth = stack.pop()
+            count += 1
+            if count > _MAX_MIME_PARTS or depth > _MAX_MIME_DEPTH:
+                return True
+            if not isinstance(part, dict):
+                raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path="payload.parts")
+            mime = _part_mime_type(part)
+            body = part.get("body", {})
+            if not isinstance(body, dict):
+                raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path="payload.body")
+            attachment = body.get("attachmentId")
+            filename = part.get("filename", "")
+            if _is_attachment_part(part, attachment, filename):
+                continue
+            if mime in {"text/plain", "text/html"} and attachment and not body.get("data"):
+                attachment = _required_identifier(
+                    attachment, maximum=4096, field_path="payload.body.attachmentId"
+                )
+                if fetched >= 8:
+                    incomplete = True
+                    continue
+                fetched += 1
+                try:
+                    content = await self.get_attachment_bytes(
+                        token, GmailAttachmentInput(message_id=message_id, attachment_id=attachment)
+                    )
+                except GmailApiError as exc:
+                    if exc.code != "GMAIL_RESPONSE_TOO_LARGE":
+                        raise
+                    incomplete = True
+                    continue
+                part["body"] = {
+                    "data": base64.urlsafe_b64encode(content).decode("ascii"),
+                    "size": len(content),
+                }
+            children = part.get("parts", [])
+            if not isinstance(children, list):
+                raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path="payload.parts")
+            stack.extend((child, depth + 1) for child in reversed(children))
+        return incomplete
 
     async def get_thread(self, access_token: str, request: GmailThreadInput) -> GmailThread:
         payload = await self._get_json(
@@ -305,14 +359,36 @@ class GmailApiClient:
             raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
         truncated = len(raw_messages) > 25
         messages: list[GmailMessage] = []
+        failures = []
         for raw_message in raw_messages[:25]:
-            message = _parse_message(raw_message, include_body=True)
+            identifier = _required_identifier(
+                raw_message.get("id") if isinstance(raw_message, dict) else None
+            )
+            if raw_message.get("threadId") != thread_id:
+                raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path="threadId")
+            try:
+                incomplete = await self._resolve_external_bodies(
+                    access_token, raw_message, identifier
+                )
+                message = _parse_message(raw_message, include_body=True)
+            except GmailApiError as exc:
+                if exc.code not in {
+                    "GMAIL_MALFORMED_RESPONSE",
+                    "GMAIL_RESPONSE_TOO_LARGE",
+                    "GMAIL_NOT_FOUND",
+                }:
+                    raise
+                failures.append(GmailRetrievalFailure(message_id=identifier, code=exc.code))
+                continue
+            if incomplete:
+                message = message.model_copy(update={"body_truncated": True})
             if message.thread_id != thread_id:
                 raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
             candidate = GmailThread(
                 thread_id=thread_id,
                 messages=(*messages, message),
                 messages_truncated=truncated,
+                failures=tuple(failures),
             )
             # A small per-field bound does not sufficiently bound a long
             # thread. Stop before it could exceed the Personal Tool Registry's
@@ -321,10 +397,13 @@ class GmailApiClient:
                 truncated = True
                 break
             messages.append(message)
+        if failures and not messages:
+            raise GmailApiError(failures[0].code)
         return GmailThread(
             thread_id=thread_id,
             messages=tuple(messages),
             messages_truncated=truncated,
+            failures=tuple(failures),
         )
 
     async def list_labels(self, access_token: str) -> GmailLabelList:
@@ -367,7 +446,12 @@ class GmailApiClient:
         # Gmail attachment content is deliberately never requested through
         # users.messages.attachments.get. The parent message's MIME structure
         # already contains the allowed metadata.
-        message = await self.get_message(access_token, request)
+        payload = await self._get_json(
+            access_token, f"/messages/{_quote_identifier(request.message_id)}", {"format": "full"}
+        )
+        message = _parse_message(payload, include_body=True)
+        if message.message_id != request.message_id:
+            raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path="id")
         return GmailAttachmentMetadataList(
             message_id=message.message_id,
             attachments=message.attachments,
@@ -476,6 +560,8 @@ class GmailApiClient:
                 continue
             if status == 401:
                 raise GmailApiError("GMAIL_AUTHORIZATION_REQUIRED")
+            if status == 403 and _error_reason(payload) == "insufficientPermissions":
+                raise GmailApiError("GMAIL_AUTHORIZATION_REQUIRED")
             if status == 404:
                 raise GmailApiError("GMAIL_NOT_FOUND")
             if retryable:
@@ -550,17 +636,19 @@ def _quote_identifier(value: str) -> str:
     return quote(value, safe="")
 
 
-def _required_identifier(value: object) -> str:
+def _required_identifier(
+    value: object, *, maximum: int = 256, field_path: str = "identifier"
+) -> str:
     if (
         not isinstance(value, str)
         or not value
-        or len(value) > 256
+        or len(value) > maximum
         or any(
             not character.isascii() or not (character.isalnum() or character in "_-")
             for character in value
         )
     ):
-        raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
+        raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path=field_path)
     return value
 
 
@@ -600,6 +688,36 @@ def _error_reason(payload: object) -> str | None:
 
 
 def _parse_message(payload: object, *, include_body: bool) -> GmailMessage | GmailMessageMetadata:
+    try:
+        return _parse_message_value(payload, include_body=include_body)
+    except GmailApiError as exc:
+        logging.getLogger("igris.gmail").warning(
+            "gmail_message_parse_failed",
+            extra={
+                "safe_metadata": {
+                    "stage": "message_parse",
+                    "field": exc.field_path or "message_structure",
+                    "code": exc.code,
+                }
+            },
+        )
+        raise
+    except ValueError:
+        logging.getLogger("igris.gmail").warning(
+            "gmail_message_parse_failed",
+            extra={
+                "safe_metadata": {
+                    "stage": "model_validation",
+                    "code": "GMAIL_MALFORMED_RESPONSE",
+                }
+            },
+        )
+        raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path="message_model") from None
+
+
+def _parse_message_value(
+    payload: object, *, include_body: bool
+) -> GmailMessage | GmailMessageMetadata:
     if not isinstance(payload, dict):
         raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
     message_id = _required_identifier(payload.get("id"))
@@ -688,9 +806,7 @@ def _extract_mime(
         if seen_parts > _MAX_MIME_PARTS or depth > _MAX_MIME_DEPTH:
             body_truncated = True
             break
-        mime_type = part.get("mimeType")
-        if not isinstance(mime_type, str) or not mime_type or len(mime_type) > 256:
-            raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
+        mime_type = _part_mime_type(part)
         body = part.get("body", {})
         if not isinstance(body, dict):
             raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
@@ -705,7 +821,11 @@ def _extract_mime(
                 attachments.append(
                     GmailAttachmentMetadata(
                         attachment_id=(
-                            _required_identifier(attachment_id)
+                            _required_identifier(
+                                attachment_id,
+                                maximum=4096,
+                                field_path="payload.parts.body.attachmentId",
+                            )
                             if attachment_id is not None
                             else None
                         ),
@@ -721,6 +841,8 @@ def _extract_mime(
             # Do not descend into a multipart attachment container either.
             continue
         data = body.get("data")
+        if data is not None and not isinstance(data, str):
+            raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path="payload.body.data")
         if isinstance(data, str) and mime_type.lower() in {"text/plain", "text/html"}:
             decoded, truncated, formatted = _decode_text_part(data, mime_type, _part_charset(part))
             body_truncated = body_truncated or truncated
@@ -739,10 +861,12 @@ def _extract_mime(
         if any(not isinstance(child, dict) for child in child_parts):
             raise GmailApiError("GMAIL_MALFORMED_RESPONSE")
         stack.extend((child, depth + 1) for child in reversed(child_parts))
-    if plain_bodies:
+    if any(part.text.strip() for part in plain_bodies):
         selected = _combine_text(plain_bodies)
     elif html_bodies:
         selected = _combine_text(html_bodies)
+    elif plain_bodies:
+        selected = _combine_text(plain_bodies)
     else:
         selected = None
     selected_html = _combine_text(formatted_html) if formatted_html else None
@@ -758,7 +882,9 @@ def _extract_mime(
 
 
 def _is_attachment_part(part: dict[str, Any], attachment_id: object, filename: str) -> bool:
-    if attachment_id is not None or filename:
+    if filename or (
+        attachment_id is not None and _part_mime_type(part) not in {"text/plain", "text/html"}
+    ):
         return True
     raw_headers = part.get("headers", [])
     if not isinstance(raw_headers, list):
@@ -773,6 +899,27 @@ def _is_attachment_part(part: dict[str, Any], attachment_id: object, filename: s
         if name.lower() == "content-disposition" and "attachment" in value.lower():
             return True
     return False
+
+
+def _part_mime_type(part: dict[str, Any]) -> str:
+    value = part.get("mimeType")
+    if value is None or value == "":
+        headers = part.get("headers", [])
+        if not isinstance(headers, list):
+            raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path="payload.headers")
+        for header in headers:
+            if (
+                isinstance(header, dict)
+                and str(header.get("name", "")).lower() == "content-type"
+                and isinstance(header.get("value"), str)
+            ):
+                message = Message()
+                message["content-type"] = header["value"][:1024]
+                return message.get_content_type().lower()
+        return "text/plain"
+    if not isinstance(value, str):
+        raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path="payload.mimeType")
+    return _validated_mime_type(value).lower()
 
 
 def _validated_mime_type(value: str) -> str:
@@ -809,7 +956,7 @@ def _decode_text_part(
     try:
         decoded = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
     except (UnicodeEncodeError, ValueError):
-        raise GmailApiError("GMAIL_MALFORMED_RESPONSE") from None
+        raise GmailApiError("GMAIL_MALFORMED_RESPONSE", field_path="payload.body.data") from None
     if len(decoded) > _MAX_TEXT_BODY_BYTES:
         decoded = decoded[:_MAX_TEXT_BODY_BYTES]
         truncated = True

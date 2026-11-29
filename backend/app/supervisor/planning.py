@@ -1,10 +1,8 @@
 """Server-owned, in-memory planning and TODO state for one Supervisor run.
 
-The plan emitted by a language model is only a proposal.  This module turns a
-validated proposal into immutable, observable progress state, but it is not an
-authorization mechanism: ``EvaluatedWorkflow`` remains responsible for plan
-approval, frozen scopes, exact tool-input checks, private receipts, budgets,
-and evaluation.
+The plan emitted by a language model is only a proposal. Trusted workflow code
+records actual state transitions here after authorization and private receipt
+checks. The tracker is observational and never grants permissions.
 
 No object in this module is persisted.  It deliberately contains only safe
 progress metadata and identifiers; private receipt data, tool arguments,
@@ -14,24 +12,25 @@ events.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from threading import Lock
 from typing import Annotated, Self
 from uuid import uuid4
 
-from pydantic import AwareDatetime, Field, StringConstraints, field_validator, model_validator
+from pydantic import AwareDatetime, StringConstraints, field_validator, model_validator
 
 from app.contracts import (
     Contract,
-    EvaluationCheck,
-    EvaluationOutcome,
-    EvaluationResult,
     EvidenceReference,
     FailureInfo,
+    ToolExecutionStatus,
 )
+from app.personal.registry import ToolAuthorizationReceipt, ToolReceipt
 from app.runtime import PermissionGrant
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
@@ -63,7 +62,6 @@ class PlanStatus(StrEnum):
     COMPLETED = "completed"
     FAILED = "failed"
     NEEDS_APPROVAL = "needs_approval"
-    NEEDS_REVISION = "needs_revision"
     CANCELLED = "cancelled"
 
 
@@ -71,7 +69,6 @@ class PlanningEventType(StrEnum):
     PLAN_CREATED = "plan_created"
     PLAN_SUBMITTED_FOR_APPROVAL = "plan_submitted_for_approval"
     PLAN_APPROVED = "plan_approved"
-    PLAN_REVISED = "plan_revised"
     TODO_CREATED = "todo_created"
     TODO_STARTED = "todo_started"
     TODO_COMPLETED = "todo_completed"
@@ -79,7 +76,6 @@ class PlanningEventType(StrEnum):
     TODO_CANCELLED = "todo_cancelled"
     SPECIALIST_STARTED = "specialist_started"
     SPECIALIST_COMPLETED = "specialist_completed"
-    EVALUATION_COMPLETED = "evaluation_completed"
     WORKFLOW_COMPLETED = "workflow_completed"
     WORKFLOW_FAILED = "workflow_failed"
 
@@ -95,8 +91,8 @@ class FrozenPlanScope(Contract):
     """Safe snapshot for observability; it is not authorization evidence.
 
     Actual authorization continues to use the private ``ApprovedScope`` and
-    registry attestation in the evaluated workflow.  This separate snapshot is
-    intentionally immutable so a plan revision cannot modify what was approved.
+    registry attestation in the authorized workflow. This separate immutable
+    snapshot records the permissions and manifest selected by the server.
     """
 
     scope_id: Identifier
@@ -160,7 +156,6 @@ class TodoItem(Contract):
     created_at: AwareDatetime
     updated_at: AwareDatetime
     completion_evidence: EvidenceReference | None = None
-    evaluation: EvaluationResult | None = None
     blocker: FailureInfo | None = None
 
     @field_validator("created_at", "updated_at")
@@ -180,11 +175,9 @@ class TodoItem(Contract):
             if (
                 self.execution_task_id is None
                 or self.completion_evidence is None
-                or self.evaluation is None
-                or self.evaluation.outcome != EvaluationOutcome.ACCEPTED
                 or self.blocker is not None
             ):
-                raise ValueError("completed todos require accepted verified execution evidence")
+                raise ValueError("completed todos require authorized execution evidence")
         elif self.completion_evidence is not None:
             raise ValueError("only completed todos may retain completion evidence")
         if self.status == TodoStatus.BLOCKED and self.blocker is None:
@@ -192,24 +185,6 @@ class TodoItem(Contract):
         if self.status != TodoStatus.BLOCKED and self.blocker is not None:
             raise ValueError("only blocked todos may retain a blocker explanation")
         return self
-
-
-class PlanRevision(Contract):
-    """A bounded retry of an existing step, never a new authorization request."""
-
-    revision_id: Identifier
-    plan_id: Identifier
-    todo_id: Identifier
-    revision_number: Annotated[int, Field(strict=True, ge=1)]
-    frozen_scope_id: Identifier
-    reason: Text
-    failed_checks: tuple[EvaluationCheck, ...]
-    created_at: AwareDatetime
-
-    @field_validator("created_at")
-    @classmethod
-    def normalize_timestamp(cls, value: datetime) -> datetime:
-        return value.astimezone(UTC)
 
 
 class SupervisorExecutionPlan(Contract):
@@ -226,7 +201,6 @@ class SupervisorExecutionPlan(Contract):
     created_at: AwareDatetime
     updated_at: AwareDatetime
     frozen_scope: FrozenPlanScope | None = None
-    revisions: tuple[PlanRevision, ...] = ()
 
     @field_validator("created_at", "updated_at")
     @classmethod
@@ -258,19 +232,12 @@ class SupervisorExecutionPlan(Contract):
             PlanStatus.EXECUTING,
             PlanStatus.COMPLETED,
             PlanStatus.NEEDS_APPROVAL,
-            PlanStatus.NEEDS_REVISION,
         }:
             raise ValueError("an executing plan requires a frozen server scope")
         if self.status == PlanStatus.COMPLETED and any(
             todo.status != TodoStatus.COMPLETED for todo in self.todos
         ):
             raise ValueError("a completed plan cannot have incomplete todos")
-        if any(revision.plan_id != self.plan_id for revision in self.revisions):
-            raise ValueError("revisions must belong to their plan")
-        if self.frozen_scope is not None and any(
-            revision.frozen_scope_id != self.frozen_scope.scope_id for revision in self.revisions
-        ):
-            raise ValueError("revisions cannot change the frozen scope")
         return self
 
 
@@ -284,7 +251,6 @@ class PlanningLifecycleEvent(Contract):
     timestamp: AwareDatetime
     todo_id: Identifier | None = None
     specialist_task_id: Identifier | None = None
-    evaluation_outcome: EvaluationOutcome | None = None
     summary: Text | None = None
 
     @field_validator("timestamp")
@@ -295,25 +261,61 @@ class PlanningLifecycleEvent(Contract):
 
 @dataclass(frozen=True, slots=True)
 class VerifiedTodoCompletion:
-    """Private proof handed to the progress tracker by trusted workflow code.
+    """Private provenance for a completed task, not proof of provider truth.
 
-    This intentionally is not a Pydantic contract or model-visible value.  The
-    evaluated workflow creates it only after the independent evaluator accepted
-    evidence marked verified.  Its public projection is the evidence reference
-    and accepted evaluation stored on ``TodoItem``.
+    Trusted workflow code constructs this from actual in-process registry receipts.
+    The tracker checks every receipt against its frozen permission/manifest
+    snapshot before marking a TODO completed.
     """
 
     execution_task_id: str
-    evaluation: EvaluationResult
-    evidence: EvidenceReference
+    conversation_id: str
+    receipts: tuple[ToolReceipt, ...] = field(repr=False)
+
+    @classmethod
+    def from_receipts(
+        cls, *, execution_task_id: str, conversation_id: str, receipts: Sequence[ToolReceipt]
+    ) -> VerifiedTodoCompletion:
+        return cls(execution_task_id, conversation_id, tuple(receipts))
 
     def __post_init__(self) -> None:
         if (
             not self.execution_task_id
-            or self.evaluation.task_id != self.execution_task_id
-            or self.evaluation.outcome != EvaluationOutcome.ACCEPTED
+            or not self.conversation_id
+            or not isinstance(self.receipts, tuple)
+            or not self.receipts
         ):
-            raise ValueError("verified completion must bind accepted evaluation to execution")
+            raise ValueError("completion requires task identity and private receipts")
+        for receipt in self.receipts:
+            if not isinstance(receipt, ToolReceipt):
+                raise TypeError("completion requires private tool receipts")
+            authorization = receipt.authorization
+            if (
+                receipt.task_id != self.execution_task_id
+                or receipt.conversation_id != self.conversation_id
+                or receipt.metadata.status != ToolExecutionStatus.SUCCEEDED
+                or not receipt.evidence
+                or receipt.input_json is None
+                or receipt.output_json is None
+                or not isinstance(authorization, ToolAuthorizationReceipt)
+                or authorization.authorized is not True
+                or authorization.task_id != receipt.task_id
+                or authorization.conversation_id != receipt.conversation_id
+                or authorization.tool_name != receipt.metadata.tool_name
+                or authorization.required_permission != receipt.required_permission
+                or authorization.input_sha256
+                != hashlib.sha256(receipt.input_json.encode("utf-8")).hexdigest()
+            ):
+                raise ValueError("completion requires authorized matching tool receipts")
+            try:
+                output = json.loads(receipt.output_json)
+                references = tuple(
+                    EvidenceReference.model_validate(item) for item in output["evidence"]
+                )
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("receipt evidence does not match the observed output") from None
+            if references != receipt.evidence:
+                raise ValueError("receipt evidence does not match the observed output")
 
 
 def _assert_acyclic_dependencies(todos: Sequence[TodoItem]) -> None:
@@ -499,33 +501,26 @@ class PlanningTracker:
                 specialist_task_id=specialist_task_id,
             )
 
-    def record_evaluation(
-        self, todo_id: str, *, specialist_task_id: str, evaluation: EvaluationResult
-    ) -> None:
-        with self._lock:
-            todo = self._todo(todo_id)
-            self._require_active_todo(todo, specialist_task_id)
-            if evaluation.task_id != specialist_task_id:
-                raise ValueError("evaluation must match the specialist task")
-            updated = todo.model_copy(update={"evaluation": evaluation, "updated_at": self._now()})
-            self._replace_todo(updated)
-            self._emit(
-                PlanningEventType.EVALUATION_COMPLETED,
-                todo_id=todo_id,
-                specialist_task_id=specialist_task_id,
-                evaluation_outcome=evaluation.outcome,
-            )
-
     def complete_todo(self, todo_id: str, *, completion: VerifiedTodoCompletion) -> None:
         with self._lock:
+            if not isinstance(completion, VerifiedTodoCompletion):
+                raise TypeError("todo completion requires private receipt provenance")
             todo = self._todo(todo_id)
             self._require_active_todo(todo, completion.execution_task_id)
-            if todo.evaluation != completion.evaluation:
-                raise ValueError("todo completion requires its recorded accepted evaluation")
+            frozen = self._plan.frozen_scope
+            if frozen is None or completion.conversation_id != self._plan.conversation_id:
+                raise ValueError("receipt provenance does not match the approved plan")
+            manifest = {item.tool_name: item.permission for item in frozen.tool_manifest}
+            if any(
+                receipt.required_permission not in frozen.permissions
+                or manifest.get(receipt.metadata.tool_name) != receipt.required_permission
+                for receipt in completion.receipts
+            ):
+                raise ValueError("receipt provenance does not match the approved tool manifest")
             updated = todo.model_copy(
                 update={
                     "status": TodoStatus.COMPLETED,
-                    "completion_evidence": completion.evidence,
+                    "completion_evidence": completion.receipts[0].evidence[0],
                     "updated_at": self._now(),
                 }
             )
@@ -534,7 +529,6 @@ class PlanningTracker:
                 PlanningEventType.TODO_COMPLETED,
                 todo_id=todo_id,
                 specialist_task_id=completion.execution_task_id,
-                evaluation_outcome=completion.evaluation.outcome,
             )
 
     def block_todo(
@@ -586,47 +580,11 @@ class PlanningTracker:
                 summary="Workflow cancellation was requested; executed external work is not reversed.",
             )
 
-    def revise_todo(
-        self, todo_id: str, *, reason: str, failed_checks: Sequence[EvaluationCheck]
-    ) -> None:
-        with self._lock:
-            todo = self._todo(todo_id)
-            if (
-                todo.status != TodoStatus.IN_PROGRESS
-                or todo.evaluation is None
-                or todo.evaluation.outcome != EvaluationOutcome.NEEDS_REVISION
-                or self._plan.frozen_scope is None
-            ):
-                raise ValueError("only evaluated in-progress todos can be revised")
-            revision = PlanRevision(
-                revision_id=uuid4().hex,
-                plan_id=self._plan.plan_id,
-                todo_id=todo_id,
-                revision_number=len(self._plan.revisions) + 1,
-                frozen_scope_id=self._plan.frozen_scope.scope_id,
-                reason=reason,
-                failed_checks=tuple(failed_checks),
-                created_at=self._now(),
-            )
-            updated = todo.model_copy(
-                update={"status": TodoStatus.PENDING, "updated_at": revision.created_at}
-            )
-            self._replace_todo(updated, revisions=(*self._plan.revisions, revision))
-            self._emit(
-                PlanningEventType.PLAN_REVISED,
-                todo_id=todo_id,
-                specialist_task_id=todo.execution_task_id,
-                evaluation_outcome=EvaluationOutcome.NEEDS_REVISION,
-                summary=reason,
-                timestamp=revision.created_at,
-            )
-
     def workflow_completed(self) -> None:
         with self._lock:
             if self._plan.status not in {
                 PlanStatus.APPROVED,
                 PlanStatus.EXECUTING,
-                PlanStatus.NEEDS_REVISION,
             }:
                 raise ValueError("workflow cannot complete from its current plan state")
             if any(todo.status != TodoStatus.COMPLETED for todo in self._plan.todos):
@@ -697,12 +655,6 @@ class PlanningTracker:
                 raise ValueError("approval state requires an approved frozen scope")
             self._set_plan(status=PlanStatus.NEEDS_APPROVAL)
 
-    def workflow_needs_revision(self) -> None:
-        with self._lock:
-            if self._plan.frozen_scope is None:
-                raise ValueError("revision state requires an approved frozen scope")
-            self._set_plan(status=PlanStatus.NEEDS_REVISION)
-
     def _todo(self, todo_id: str) -> TodoItem:
         for todo in self._plan.todos:
             if todo.todo_id == todo_id:
@@ -718,19 +670,13 @@ class PlanningTracker:
         if todo.status != TodoStatus.IN_PROGRESS or todo.execution_task_id != specialist_task_id:
             raise ValueError("todo is not active for this specialist task")
 
-    def _replace_todo(
-        self, updated: TodoItem, *, revisions: tuple[PlanRevision, ...] | None = None
-    ) -> None:
-        # ``model_copy`` is intentionally used to preserve immutable snapshots,
-        # but it does not validate updates. Re-parse the serialized value before
-        # it becomes tracker state so a transition cannot bypass TodoItem rules.
+    def _replace_todo(self, updated: TodoItem) -> None:
+        # Revalidate immutable snapshots; model_copy itself does not validate updates.
         updated = TodoItem.model_validate(updated.model_dump(mode="python"))
         todos = tuple(
             updated if todo.todo_id == updated.todo_id else todo for todo in self._plan.todos
         )
-        self._set_plan(
-            todos=todos, revisions=self._plan.revisions if revisions is None else revisions
-        )
+        self._set_plan(todos=todos)
 
     def _set_plan(self, *, at: datetime | None = None, **updates: object) -> None:
         payload = self._plan.model_dump(mode="python")
@@ -747,7 +693,6 @@ class PlanningTracker:
         *,
         todo_id: str | None = None,
         specialist_task_id: str | None = None,
-        evaluation_outcome: EvaluationOutcome | None = None,
         summary: str | None = None,
         timestamp: datetime | None = None,
     ) -> None:
@@ -760,7 +705,6 @@ class PlanningTracker:
                 timestamp=timestamp or self._now(),
                 todo_id=todo_id,
                 specialist_task_id=specialist_task_id,
-                evaluation_outcome=evaluation_outcome,
                 summary=summary,
             )
         )

@@ -30,17 +30,14 @@ NOW = datetime(2026, 1, 1, tzinfo=UTC)
 SESSION = "s" * 43
 
 
-def test_recent_operation_is_selected_only_for_explicit_latest_five():
-    assert _gmail_operations("Show my latest 5 emails") == (GmailOperation.RECENT_MESSAGE_METADATA,)
-    assert _gmail_operations("Show my five most recent Gmail messages") == (
-        GmailOperation.RECENT_MESSAGE_METADATA,
-    )
-    assert _gmail_operations("Find my five latest emails from Alice") != (
-        GmailOperation.RECENT_MESSAGE_METADATA,
-    )
-    assert _gmail_operations("Show my latest 10 emails") != (
-        GmailOperation.RECENT_MESSAGE_METADATA,
-    )
+def test_message_retrieval_uses_the_bounded_full_message_operation():
+    for objective in (
+        "Show my latest 5 emails",
+        "Show my five most recent Gmail messages",
+        "Find my five latest emails from Alice",
+        "Show my latest 10 emails",
+    ):
+        assert _gmail_operations(objective) == (GmailOperation.FETCH_MESSAGES,)
 
 
 def test_recent_projection_only_contains_requested_metadata():
@@ -114,7 +111,7 @@ def supervisor_responses(objective, expected_output):
 
 
 @pytest.mark.asyncio
-async def test_recent_messages_through_supervisor_specialist_mcp_and_evaluator(monkeypatch):
+async def test_recent_messages_through_supervisor_specialist_mcp_and_receipts(monkeypatch):
     objective = "Show my latest 5 Gmail emails"
     models = iter(
         [
@@ -125,7 +122,7 @@ async def test_recent_messages_through_supervisor_specialist_mcp_and_evaluator(m
                         content="",
                         tool_calls=[
                             {
-                                "name": "gmail_recent_message_metadata",
+                                "name": "gmail_fetch_messages",
                                 "args": {},
                                 "id": "fixture-call",
                                 "type": "tool_call",
@@ -151,10 +148,12 @@ async def test_recent_messages_through_supervisor_specialist_mcp_and_evaluator(m
                 "threadId": "t1",
                 "labelIds": [],
                 "payload": {
+                    "mimeType": "text/plain",
                     "headers": [
                         {"name": "From", "value": "Fixture Sender"},
                         {"name": "Subject", "value": "Fixture Subject"},
-                    ]
+                    ],
+                    "body": {"data": "SGVsbG8gZnJvbSB0aGUgZml4dHVyZS4"},
                 },
             },
         )
@@ -172,15 +171,15 @@ async def test_recent_messages_through_supervisor_specialist_mcp_and_evaluator(m
         )
         result = await service.execute(objective=objective, browser_session_id=SESSION)
         assert result.status == TaskStatus.COMPLETED
-        assert result.message == "I found 1 email. You can view it in your Email workspace."
-        assert all(
-            value not in result.message for value in ("Fixture Sender", "Fixture Subject", "m1")
-        )
+        assert "I found 1 matching email" in result.message
+        assert "Fixture Sender" in result.message
+        assert "Fixture Subject" in result.message
+        assert all(value not in result.message for value in ("Hello from the fixture", "m1"))
         assert result.email is not None
         assert len(result.email.messages) == 1
         assert result.email.messages[0].sender == "Fixture Sender"
         assert result.email.messages[0].subject == "Fixture Subject"
-        assert result.email.messages[0].body_text is None
+        assert result.email.messages[0].body_text == "Hello from the fixture."
         assert result.email_selection_token
         assert result.evidence
         assert requests == ["/gmail/v1/users/me/messages", "/gmail/v1/users/me/messages/m1"]
@@ -209,9 +208,9 @@ async def test_selected_email_followup_uses_only_session_bound_verified_identifi
     models = iter(
         [
             planner(objective),
-            specialist("gmail_recent_message_metadata", {}),
+            specialist("gmail_fetch_messages", {}),
             planner(followup),
-            specialist("gmail_get_message", {"message_id": "forged"}),
+            specialist("gmail_get_message", {}),
         ]
     )
     monkeypatch.setattr("app.agent_runtime.create_openai_model", lambda _: next(models))
@@ -289,7 +288,7 @@ async def test_recent_messages_missing_grant_returns_reconnect_through_workflow(
                         content="",
                         tool_calls=[
                             {
-                                "name": "gmail_recent_message_metadata",
+                                "name": "gmail_fetch_messages",
                                 "args": {},
                                 "id": "fixture-call",
                                 "type": "tool_call",
@@ -323,7 +322,7 @@ async def test_recent_messages_missing_grant_returns_reconnect_through_workflow(
         assert (
             result.authorization_actions and result.authorization_actions[0].integration == "gmail"
         )
-        assert result.error and result.error.code == "GOOGLE_AUTHORIZATION_REQUIRED"
+        assert result.error and result.error.code == "GMAIL_AUTHORIZATION_REQUIRED"
         assert not calls
 
 

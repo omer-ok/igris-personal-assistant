@@ -1,7 +1,7 @@
 """Bounded Supervisor graph with an isolated Personal Agent boundary.
 
-All model outputs remain untrusted. A specialist report is captured separately
-from model narration and is not evaluated or finalized in this phase.
+All model outputs remain untrusted. The authorized workflow validates a
+specialist report and private receipt provenance independently of narration.
 """
 
 import asyncio
@@ -48,14 +48,12 @@ from app.contracts import (
     AgentTaskRequest,
     AgentTaskResponse,
     Contract,
-    EvaluationResult,
     FailureInfo,
     ProposedAction,
     SpecialistResult,
     SpecialistTaskReport,
     TaskStatus,
 )
-from app.evaluator.core import EvaluationRun
 from app.personal import PersonalAgent, PersonalResult
 from app.runtime import (
     PermissionGrant,
@@ -86,7 +84,7 @@ _APPROVAL_WARNING = "Pending approval requests remain in individual specialist r
 class PlanStep(Contract):
     description: _Text
     expected_output: _Text
-    # These are model proposals for plan presentation only.  The evaluated
+    # These are model proposals for plan presentation only. The authorized
     # workflow ignores them when selecting tools and freezes its own trusted
     # scope after approval.
     proposed_specialist: _Text | None = None
@@ -172,17 +170,12 @@ class TraceEvent(Contract):
         "execution_started",
         "completed",
         "failed",
-        "awaiting_evaluation",
         "needs_approval",
         "needs_revision",
         "task_accepted",
         "plan_created",
         "specialist_invoked",
         "specialist_finished",
-        "evaluation_started",
-        "evaluation_accepted",
-        "evaluation_rejected",
-        "revision_requested",
         "approval_required",
         "workflow_completed",
         "workflow_failed",
@@ -196,32 +189,27 @@ class TraceEvent(Contract):
         return value.astimezone(UTC)
 
 
-class WorkflowAttempt(Contract):
-    """One independently evaluated specialist attempt, retained outside narration."""
-
-    task_id: _Text
-    attempt: Annotated[int, Field(strict=True, ge=1)]
-    report: SpecialistTaskReport[PersonalResult]
-    evaluation: EvaluationResult
-    evaluation_details: EvaluationRun | None = None
-
-
 class SupervisorRun(Contract):
     response: AgentTaskResponse
     report: SpecialistTaskReport[SupervisorResult]
     plan: TaskPlan | None
     trace: tuple[TraceEvent, ...]
     personal_reports: tuple[SpecialistTaskReport[PersonalResult], ...] = ()
-    attempts: tuple[WorkflowAttempt, ...] = ()
     pending_proposals: tuple[ProposedAction, ...] = ()
     execution_plan: SupervisorExecutionPlan | None = None
     planning_events: tuple[PlanningLifecycleEvent, ...] = ()
     _authorized_receipts: tuple = PrivateAttr(default=())
+    _conversational_lead: str = PrivateAttr(default="")
 
     @property
     def authorized_receipts(self) -> tuple:
         """Only in-process, validated receipts; never reconstructed from model output."""
         return self._authorized_receipts
+
+    @property
+    def conversational_lead(self) -> str:
+        """A server-validated, non-factual phrase; never authorizes a result."""
+        return self._conversational_lead
 
 
 class _ToolFailure(Exception):
@@ -270,6 +258,8 @@ class Supervisor:
         tools: Sequence[BaseTool] = (),
         personal_agent: PersonalAgent | None = None,
         authorized_workflow: object | None = None,
+        nearby_location_bound: bool = False,
+        direct_operation_bound: bool = False,
         response_mode: Literal["provider", "tool"] = "provider",
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -280,6 +270,27 @@ class Supervisor:
             raise ValueError("Personal Agent cannot be combined with direct Supervisor tools")
         self._personal_agent = personal_agent
         self._authorized_workflow = authorized_workflow
+        if type(nearby_location_bound) is not bool:
+            raise TypeError("nearby location availability must be server-selected")
+        if type(direct_operation_bound) is not bool:
+            raise TypeError("direct operation availability must be server-selected")
+        self._direct_operation_bound = direct_operation_bound
+        self._planning_guidance = (
+            " The current nearby-search task already has a server-authorized location "
+            "and category. Plan concrete tool operations only. Do not add steps to "
+            "identify preferences, acquire location, check permissions, or prepare a "
+            "query; the nearby search itself is one direct operation."
+            if nearby_location_bound
+            else (
+                " The current task is one server-bound read operation with no discovery or "
+                "preparation step. All required inputs are already supplied by trusted server "
+                "state, including location when the operation requires it. Do not add steps to "
+                "acquire location, interpret the query, or prepare inputs. "
+                "Produce exactly one plan step for that operation."
+                if direct_operation_bound
+                else ""
+            )
+        )
         if authorized_workflow is not None and (personal_agent is None or tools):
             raise ValueError("authorized workflow requires only the Personal Agent")
         if personal_agent is not None and authorized_workflow is None:
@@ -301,7 +312,7 @@ class Supervisor:
         return create_agent(
             model=self._model,
             tools=list(tools),
-            system_prompt=_SYSTEM_PROMPT,
+            system_prompt=_SYSTEM_PROMPT + self._planning_guidance,
             middleware=[
                 *(
                     [SharedModelCallLimitMiddleware(model_budget)]
@@ -416,7 +427,6 @@ class Supervisor:
                 "execution_started",
                 "completed",
                 "failed",
-                "awaiting_evaluation",
                 "needs_approval",
                 "needs_revision",
             ],

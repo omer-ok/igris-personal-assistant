@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { mapsScriptUrl, setMarkerSelection, type AdvancedMarker } from "../lib/google-maps.ts";
+import { mapsScriptUrl, setMarkerSelection, type AdvancedMarker, type PinElement } from "../lib/google-maps.ts";
 import { isPlaceMapResponse, isPlacePhotosInput, placesViewState, selectedPlace, type Place, type PlaceMapResponse } from "../lib/places.ts";
 
 const place: Place = {
@@ -35,15 +35,17 @@ test("result and marker selection resolve only returned places and photo request
 });
 
 test("the verified anchor marker stays distinct while result marker selection changes", () => {
-  const anchorPin = { style: { color: "" } } as unknown as HTMLElement;
-  const resultPin = { style: { color: "" } } as unknown as HTMLElement;
-  const marker = (): AdvancedMarker => ({ map: null, zIndex: 0, addListener: () => ({ remove: () => undefined }) });
-  const markers = new Map<string, { marker: AdvancedMarker; pin: HTMLElement; anchor?: boolean }>([
+  const pin = (): PinElement => ({ background: "", borderColor: "", glyphColor: "", scale: 1 });
+  const anchorPin = pin();
+  const resultPin = pin();
+  const marker = (): AdvancedMarker => ({ map: null, zIndex: 0, append: () => undefined, addEventListener: () => undefined, removeEventListener: () => undefined });
+  const markers = new Map<string, { marker: AdvancedMarker; pin: PinElement; anchor?: boolean }>([
     ["anchor:ChIJmosque", { marker: marker(), pin: anchorPin, anchor: true }],
     ["ChIJplace_1", { marker: marker(), pin: resultPin }],
   ]);
   setMarkerSelection(markers, "ChIJplace_1");
-  assert.equal(anchorPin.style.color, "#f4b66a");
-  assert.equal(resultPin.style.color, "#f4b66a");
+  assert.equal(anchorPin.background, "#f4b66a");
+  assert.equal(resultPin.background, "#f4b66a");
+  assert.equal(resultPin.scale, 1.25);
   assert.equal(markers.get("anchor:ChIJmosque")?.marker.zIndex, 2);
 });

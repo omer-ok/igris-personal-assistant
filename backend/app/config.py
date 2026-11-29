@@ -31,6 +31,10 @@ class Settings(BaseSettings):
         default="development", validation_alias="GOOGLE_OAUTH_ENVIRONMENT"
     )
     app_timezone: str = Field(default="Asia/Karachi", validation_alias="APP_TIMEZONE")
+    gmail_default_results: int = Field(default=10, ge=1, le=20)
+    gmail_max_results: int = Field(default=20, ge=1, le=20)
+    gmail_pagination_ttl_seconds: int = Field(default=900, ge=60, le=3600)
+    gmail_pagination_max_entries: int = Field(default=256, ge=1, le=4096)
     # This intentionally has no IGRIS_ prefix. Google Cloud setup and the
     # frontend use the documented Maps variable names, while this private key
     # is read solely by FastAPI and never forwarded to Next.js.

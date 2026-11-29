@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from threading import Lock
-from typing import Protocol, Self
+from typing import Any, Protocol, Self
 from uuid import uuid4
 
 from langchain_core.tools import StructuredTool
@@ -47,6 +47,19 @@ _RESERVED_INPUTS = frozenset(
 )
 
 
+class _StrictStructuredTool(StructuredTool):
+    """Validate even empty schemas; LangChain otherwise silently drops all input."""
+
+    def _to_args_and_kwargs(
+        self, tool_input: str | dict[str, Any], tool_call_id: str | None
+    ) -> tuple[tuple, dict]:
+        schema = self.args_schema
+        if isinstance(schema, type) and issubclass(schema, Contract) and not schema.model_fields:
+            schema.model_validate(tool_input)
+            return (), {}
+        return super()._to_args_and_kwargs(tool_input, tool_call_id)
+
+
 def _alias_names(alias: str | AliasPath | AliasChoices | None) -> set[str]:
     if isinstance(alias, str):
         return {alias}
@@ -55,6 +68,20 @@ def _alias_names(alias: str | AliasPath | AliasChoices | None) -> set[str]:
     if isinstance(alias, AliasChoices):
         return set().union(*(_alias_names(choice) for choice in alias.choices))
     return set()
+
+
+def _validate_input_schema(schema: type[Contract]) -> None:
+    """The canonical and model-facing schemas obey the same trust boundary."""
+    if schema.model_config.get("extra") != "forbid":
+        raise ValueError("tool inputs must reject unrecognized fields")
+    names = set(schema.model_fields)
+    names.update(schema.model_json_schema().get("properties", {}))
+    for field_info in schema.model_fields.values():
+        names.update(_alias_names(field_info.alias))
+        names.update(_alias_names(field_info.validation_alias))
+        names.update(_alias_names(field_info.serialization_alias))
+    if _RESERVED_INPUTS.intersection(names):
+        raise ValueError("tool input cannot supply permissions or runtime context")
 
 
 class PersonalToolOutput(Contract):
@@ -86,6 +113,7 @@ class PersonalToolSpec:
     handler: Callable[[Contract], Awaitable[PersonalToolOutput]]
     timeout_seconds: float = 5.0
     input_normalizer: ToolInputNormalizer | None = None
+    model_input_schema: type[Contract] | None = None
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", self.name):
@@ -104,15 +132,7 @@ class PersonalToolSpec:
             self.output_schema, PersonalToolOutput
         ):
             raise TypeError("output schema must extend PersonalToolOutput")
-        if self.input_schema.model_config.get("extra") != "forbid":
-            raise ValueError("tool inputs must reject unrecognized fields")
-        schema_fields = set(self.input_schema.model_fields)
-        schema_fields.update(self.input_schema.model_json_schema().get("properties", {}))
-        for schema_field in self.input_schema.model_fields.values():
-            schema_fields.update(_alias_names(schema_field.alias))
-            schema_fields.update(_alias_names(schema_field.validation_alias))
-        if _RESERVED_INPUTS.intersection(schema_fields):
-            raise ValueError("tool input cannot supply permissions or runtime context")
+        _validate_input_schema(self.input_schema)
         if self.output_schema.model_config.get("extra") != "forbid":
             raise ValueError("tool outputs must reject unrecognized fields")
         if not inspect.iscoroutinefunction(self.handler):
@@ -124,6 +144,14 @@ class PersonalToolSpec:
             or inspect.iscoroutinefunction(self.input_normalizer)
         ):
             raise ValueError("tool input normalizer must be a synchronous callable")
+        if self.model_input_schema is not None and (
+            not isinstance(self.model_input_schema, type)
+            or not issubclass(self.model_input_schema, Contract)
+            or self.input_normalizer is None
+        ):
+            raise ValueError("a separate model input schema requires a trusted normalizer")
+        if self.model_input_schema is not None:
+            _validate_input_schema(self.model_input_schema)
 
 
 class MCPToolRegistry(Protocol):
@@ -406,18 +434,21 @@ class BoundPersonalTools:
                 # tool arguments cannot create or change the bound grant.
                 if spec.permission not in self._context.available_permissions:
                     raise RegistryToolError("PERMISSION_DENIED")
-                input_value = spec.input_schema.model_validate(kwargs)
-                if len(input_value.model_dump_json().encode("utf-8")) > _MAX_TOOL_INPUT_BYTES:
+                exposed_schema = spec.model_input_schema or spec.input_schema
+                exposed_input = exposed_schema.model_validate(kwargs)
+                if len(exposed_input.model_dump_json().encode("utf-8")) > _MAX_TOOL_INPUT_BYTES:
                     raise RegistryToolError("INPUT_TOO_LARGE")
                 if spec.input_normalizer is not None:
-                    normalized = spec.input_normalizer(input_value.model_copy(deep=True))
+                    normalized = spec.input_normalizer(exposed_input.model_copy(deep=True))
                     if not isinstance(normalized, spec.input_schema):
                         raise RegistryToolError("INVALID_INPUT")
                     input_value = spec.input_schema.model_validate(
                         normalized.model_dump(mode="python")
                     )
-                    if len(input_value.model_dump_json().encode("utf-8")) > _MAX_TOOL_INPUT_BYTES:
-                        raise RegistryToolError("INPUT_TOO_LARGE")
+                else:
+                    input_value = spec.input_schema.model_validate(exposed_input.model_dump())
+                if len(input_value.model_dump_json().encode("utf-8")) > _MAX_TOOL_INPUT_BYTES:
+                    raise RegistryToolError("INPUT_TOO_LARGE")
                 async with asyncio.timeout(spec.timeout_seconds) as deadline:
                     async with self._semaphore:
                         if self._tool_input_authorizer is not None:
@@ -549,10 +580,10 @@ class BoundPersonalTools:
                 raise RegistryToolError("CLOCK_ERROR")
             return serialized_output
 
-        return StructuredTool.from_function(
+        return _StrictStructuredTool.from_function(
             coroutine=invoke,
             name=spec.name,
             description=spec.description,
-            args_schema=spec.input_schema,
+            args_schema=spec.model_input_schema or spec.input_schema,
             handle_validation_error=invalid_input,
         )

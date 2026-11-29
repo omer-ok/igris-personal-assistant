@@ -9,6 +9,7 @@ import pytest
 
 from app.agent_runtime import (
     ChatExecutionService,
+    ChatHistoryTurn,
     PlaceCoordinate,
     PlaceNearbySearchInput,
     _calendar_operations,
@@ -82,6 +83,8 @@ async def fixture_handler(_: Query) -> QueryOutput:
         ("Hotels near my location", "hotel"),
         ("Mosques near me", "mosque"),
         ("Find supermarkets nearby", "supermarket"),
+        ("Find a burger spot near me", "restaurant"),
+        ("Find burger spots nearby", "restaurant"),
     ],
 )
 def test_nearby_categories_follow_the_user_request(prompt, place_type):
@@ -121,6 +124,20 @@ def test_capability_selection_is_closed_and_read_only():
     assert write_request.documents is False
     assert write_request.places is False
     assert select_capabilities("Check my email at my email address").places is False
+    message_search = select_capabilities("Find messages from Nazi Omer")
+    assert message_search.gmail is True
+    assert message_search.places is False
+    meeting_email = select_capabilities("Find meeting emails from yesterday")
+    assert meeting_email.gmail is True
+    assert meeting_email.calendar is False
+    assert select_capabilities("Show my next meeting").calendar is True
+    assert (
+        select_capabilities(
+            "Tell me something interesting",
+            history=(ChatHistoryTurn(role="user", content="Find cafes near me"),),
+        ).places
+        is False
+    )
 
 
 @pytest.mark.asyncio
@@ -190,8 +207,43 @@ def test_casual_and_information_requests_do_not_enter_task_planning_paths():
     )
 
 
+@pytest.mark.parametrize(
+    ("message", "route"),
+    [
+        ("Hi, check my emails", "specialist"),
+        ("Hey, find coffee nearby", "needs_location"),
+        ("Hello, send an email", "needs_approval"),
+        ("Hi, explain artificial intelligence", "information"),
+    ],
+)
+def test_greeting_prefix_does_not_swallow_requests(message, route):
+    selection = select_capabilities(
+        message, history=(ChatHistoryTurn(role="user", content="Find restaurants nearby"),)
+    )
+    assert (
+        classify_chat_route(
+            objective=message, selection=selection, location=None, location_hint=None
+        )
+        == route
+    )
+
+
+def test_assistant_capability_list_does_not_establish_a_places_search():
+    selection = select_capabilities(
+        "Sounds good",
+        history=(
+            ChatHistoryTurn(role="user", content="Hi"),
+            ChatHistoryTurn(
+                role="assistant",
+                content="I can help with your Gmail, Calendar, Documents, and Places tasks.",
+            ),
+        ),
+    )
+    assert not selection.places
+
+
 def test_server_policy_exposes_only_task_relevant_read_tools():
-    assert _gmail_operations("Find unread Gmail emails") == (GmailOperation.SEARCH_MESSAGES,)
+    assert _gmail_operations("Find unread Gmail emails") == (GmailOperation.FETCH_MESSAGES,)
     assert _gmail_operations("List email labels") == (GmailOperation.LIST_LABELS,)
     assert _calendar_operations("Check free calendar availability") == (
         CalendarOperation.GET_FREE_BUSY,
@@ -231,7 +283,7 @@ async def test_missing_browser_session_stops_google_work_before_model_or_handler
     result = await service.execute(objective="Search Gmail emails", browser_session_id=None)
     assert result.status.value == "failed"
     assert result.error is not None
-    assert result.error.code == "GOOGLE_AUTHORIZATION_REQUIRED"
+    assert result.error.code == "GMAIL_AUTHORIZATION_REQUIRED"
     assert result.authorization_actions[0].integration == "gmail"
 
 
@@ -344,8 +396,8 @@ def test_revoked_documents_grant_is_detected_from_failed_report():
     assert _run_requires_google_authorization(run)
 
 
-def test_gmail_inbox_uses_list_without_model_invented_search_terms():
-    assert _gmail_operations("check my email") == (GmailOperation.LIST_MESSAGES,)
+def test_gmail_inbox_uses_server_bound_full_message_fetch():
+    assert _gmail_operations("check my email") == (GmailOperation.FETCH_MESSAGES,)
 
 
 def test_only_authorized_receipts_with_matching_evidence_are_displayed():
