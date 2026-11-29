@@ -150,12 +150,10 @@ class PlaceHoursInput(Contract):
 
 
 class PlacePhotosInput(Contract):
-    """Photo names must have been observed in this service's short-lived registry."""
+    """Use current observed names, or refresh metadata for an authorized explicit read."""
 
     place_id: _PlaceId
-    photo_resource_names: Annotated[
-        tuple[_PhotoResourceName, ...], Field(min_length=1, max_length=5)
-    ]
+    photo_resource_names: Annotated[tuple[_PhotoResourceName, ...], Field(max_length=5)] = ()
     max_width_px: Annotated[int, Field(strict=True, ge=1, le=1_600)] | None = 800
     max_height_px: Annotated[int, Field(strict=True, ge=1, le=1_600)] | None = None
 

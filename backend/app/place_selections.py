@@ -53,7 +53,27 @@ class PlaceSelections:
             }
             self._entries[token] = (conversation_id, places, observed, labels, now + 300)
             if context is not None:
-                self._contexts[token] = context
+                # Follow-ups retain place identity, never reusable Google photo names.
+                result = context.result.model_copy(deep=True)
+                result = result.model_copy(
+                    update={
+                        "search": result.search.model_copy(
+                            update={
+                                "places": tuple(
+                                    place.model_copy(update={"photos": ()})
+                                    for place in result.search.places
+                                )
+                            }
+                        )
+                    }
+                )
+                self._contexts[token] = PlaceSearchContext(
+                    result,
+                    context.query,
+                    context.origin,
+                    context.origin_source,
+                    context.seen_place_ids,
+                )
         return token
 
     def context(self, token: str, conversation_id: str) -> PlaceSearchContext | None:

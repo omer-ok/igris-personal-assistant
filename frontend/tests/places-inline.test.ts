@@ -49,3 +49,22 @@ test("details reject unsafe website links and accept optional contact data", () 
   assert.ok(isPlace({ ...map.search.places[0], phone_number: { text: "fixture phone", truncated: false }, website_uri: "https://example.test/" }));
   assert.equal(isPlace({ ...map.search.places[0], website_uri: "javascript:alert(1)" }), false);
 });
+
+test("automatic photo cards reserve space and have no image fetch during server render", () => {
+  const source = { ...map.search.places[0], photos: [{ resource_name: "places/fixture/photos/photo", author_attributions: [] }] };
+  const html = renderToStaticMarkup(createElement(PlacesExplorer, { embedded: true, result: { ...map, search: { ...map.search, places: [source] } } }));
+  assert.ok(html.includes('data-photo-state="waiting"'));
+  assert.ok(html.includes("place-photo-skeleton"));
+  assert.ok(!html.includes('src="https://'));
+  const empty = renderToStaticMarkup(createElement(PlacesExplorer, { embedded: true, result: map }));
+  assert.ok(empty.includes("Photo unavailable"));
+});
+
+test("photo attribution and individual Google Maps source remain visible and escaped", () => {
+  const { PhotoAttribution } = load(fileURLToPath(new URL("../components/place-card-photo.tsx", import.meta.url))) as { PhotoAttribution: ComponentType<Record<string, unknown>> };
+  const html = renderToStaticMarkup(createElement(PhotoAttribution, { photo: { resource_name: "places/fixture/photos/photo", photo_uri: "https://example.test/photo", source_uri: "https://www.google.com/maps/photo/fixture", author_attributions: [{ display_name: { text: "<script>Author</script>", truncated: false }, uri: "https://example.test/author" }] } }));
+  assert.ok(html.includes("https://www.google.com/maps/photo/fixture"));
+  assert.ok(html.includes("View photo on Google Maps"));
+  assert.ok(html.includes("https://example.test/author"));
+  assert.ok(!html.includes("<script>"));
+});

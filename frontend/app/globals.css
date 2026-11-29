@@ -74,3 +74,24 @@ button:focus-visible,textarea:focus-visible,input:focus-visible,a:focus-visible 
   .places-inline .place-details h3 { font-size:20px; }
   .inline-map-toolbar { flex-wrap:wrap; }
 }
+
+/* Illustrated, bottom-anchored Advanced Markers; provider labels remain accessible titles. */
+.igris-map-marker { position:relative; width:38.4px; height:48px; transform-origin:50% 100%; transition:transform .16s ease,filter .16s ease; filter:drop-shadow(0 2px 2px #0006); }
+.igris-map-marker>img { display:block; width:100%; height:100%; }
+.igris-map-marker.is-selected { transform:scale(1.22); filter:drop-shadow(0 0 3px #fff) drop-shadow(0 2px 4px #0008); }
+.igris-map-marker.is-current { transform:scale(1.12); filter:drop-shadow(0 0 3px #6db8ff); }
+.igris-marker-number { position:absolute; top:-5px; right:-7px; min-width:17px; height:17px; display:grid; place-items:center; padding:0 2px; border:1.5px solid white; border-radius:20px; background:#162d48; color:#fff; font:700 10px/1 system-ui,sans-serif; }
+.places-inline .place-result-card { flex:0 0 240px; min-width:0; overflow:hidden; border:1px solid var(--line); border-radius:12px; background:#101c2f; scroll-snap-align:start; }
+.places-inline .place-result-card.selected { border-color:var(--gold); }
+.places-inline .place-result-card .place-result { width:100%; border:0; border-radius:0; }
+.place-card-photo { margin:0; }
+.place-photo-select { display:block; width:100%; padding:0; position:relative; aspect-ratio:16/9; border:0; overflow:hidden; border-radius:10px 10px 0 0; background:#203149; cursor:pointer; }
+.place-photo-select img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; }
+.place-photo-skeleton { position:absolute; inset:0; background:linear-gradient(110deg,#203149 20%,#33485e 45%,#203149 70%); background-size:250% 100%; animation:photo-shimmer 1.8s linear infinite; }
+.place-photo-fallback { display:grid; height:100%; place-content:center; gap:6px; color:#a1b3c8; font-size:28px; }
+.place-photo-fallback small { font-size:11px; }
+.place-photo-attribution { display:flex; flex-wrap:wrap; gap:3px 8px; padding:7px 10px; color:#b3c4d6; font-size:10px; line-height:1.4; }
+.place-photo-attribution a { color:#c3dbf5; text-decoration:underline; text-underline-offset:2px; }
+@keyframes photo-shimmer { to { background-position:-250% 0; } }
+@media (prefers-reduced-motion:reduce) { .place-photo-skeleton { animation:none; }.igris-map-marker { transition:none; } }
+@media (max-width:590px) { .places-inline .place-result-card { flex-basis:220px; } }

@@ -2,7 +2,9 @@
 
 import { useCallback, useEffect, useRef, useState, useId } from "react";
 
-import { loadGoogleMaps, onMapsAuthenticationFailure, setMarkerSelection, type AdvancedMarker, type MapInstance, type PinElement } from "../lib/google-maps";
+import { loadGoogleMaps, onMapsAuthenticationFailure, setMarkerSelection, type AdvancedMarker, type MapInstance, type PinElement, type MarkerEntry } from "../lib/google-maps";
+import { markerAsset, markerCategory } from "../lib/place-markers";
+import { PlaceCardPhoto } from "./place-card-photo";
 import { formatDistance } from "../lib/location";
 import type { ChatLocation } from "../lib/contracts";
 import {
@@ -56,7 +58,7 @@ export function PlacesExplorer({ result = null, embedded = false, details = null
   const [error, setError] = useState("");
   const container = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapInstance | null>(null);
-  const markerRefs = useRef<Map<string, { marker: AdvancedMarker; pin: PinElement; anchor?: boolean }>>(new Map());
+  const markerRefs = useRef<Map<string, MarkerEntry>>(new Map());
   const cardRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const selectedRef = useRef<string | null>(selectedId);
   const onSelectRef = useRef(onSelectPlace);
@@ -111,17 +113,35 @@ export function PlacesExplorer({ result = null, embedded = false, details = null
           bounds.extend(position);
           const resultIndex = marker.current || marker.anchor ? null : result?.markers.findIndex((item) => item.place_id === marker.place_id) ?? markerIndex;
           const selectedMarker = marker.place_id === selectedRef.current;
-          const pin = new markerLibrary.PinElement({
+          const place = selectedPlace(result, marker.place_id);
+          const category = marker.current && originSource === "device" ? "home" : place ? markerCategory(place) : null;
+          let pin: PinElement | undefined;
+          let visual: HTMLDivElement | undefined;
+          if (category) {
+            visual = document.createElement("div");
+            visual.className = `igris-map-marker${selectedMarker ? " is-selected" : ""}${marker.current ? " is-current" : ""}`;
+            visual.dataset.category = category;
+            const image = document.createElement("img");
+            image.src = markerAsset(category); image.alt = ""; image.width = 64; image.height = 80;
+            visual.append(image);
+            if (!marker.anchor) {
+              const badge = document.createElement("span");
+              badge.className = "igris-marker-number"; badge.textContent = String((resultIndex ?? 0) + 1);
+              visual.append(badge);
+            }
+          } else {
+          pin = new markerLibrary.PinElement({
             glyphText: marker.current ? "◎" : marker.anchor ? "◆" : String((resultIndex ?? 0) + 1),
             background: marker.current ? "#1877ff" : marker.anchor || selectedMarker ? "#f4b66a" : "#5289ee",
             borderColor: marker.current ? "#0b3d91" : marker.anchor || selectedMarker ? "#8b5a22" : "#244b91",
             glyphColor: "#ffffff",
             scale: marker.current ? 1.35 : marker.anchor ? 1.1 : selectedMarker ? 1.25 : 1,
           });
-          const advanced = new markerLibrary.AdvancedMarkerElement({ map, position, title: marker.current ? (originSource === "device" ? "Device search origin" : "Selected-place search origin") : marker.anchor ? `Search anchor: ${marker.label?.text || "Selected place"}` : `${(resultIndex ?? 0) + 1}. ${marker.label?.text || "Place"}${selectedPlace(result, marker.place_id)?.rating != null ? ` · ★ ${selectedPlace(result, marker.place_id)?.rating}` : ""}`, gmpClickable: !marker.anchor });
-          advanced.append(pin);
+          }
+          const advanced = new markerLibrary.AdvancedMarkerElement({ map, position, anchorLeft: "-50%", anchorTop: "-100%", zIndex: marker.current ? 3 : selectedMarker ? 1 : 0, title: marker.current ? (originSource === "device" ? "Device search origin" : "Selected-place search origin") : marker.anchor ? `Search anchor: ${marker.label?.text || "Selected place"}` : `${(resultIndex ?? 0) + 1}. ${marker.label?.text || "Place"}${selectedPlace(result, marker.place_id)?.rating != null ? ` · ★ ${selectedPlace(result, marker.place_id)?.rating}` : ""}`, gmpClickable: !marker.anchor });
+          advanced.append(visual || pin!);
           markers.push(advanced);
-          if (!marker.current) markerEntries.set(marker.place_id, { marker: advanced, pin, anchor: marker.anchor });
+          if (!marker.current) markerEntries.set(marker.place_id, { marker: advanced, pin, visual, anchor: marker.anchor });
           if (!marker.anchor) {
             const listener = () => selectPlace(marker.place_id);
             advanced.addEventListener("gmp-click", listener);
@@ -167,17 +187,14 @@ export function PlacesExplorer({ result = null, embedded = false, details = null
         <div className="places-map-wrap"><div className="places-map" ref={container} aria-label="Google Map search results" />{(state === "loading" || (!visible && configured)) && <div className="places-map-overlay" role="status">Loading map results…</div>}{!configured && <div className="places-map-overlay" role="status">The interactive map is not configured. Place details and directions remain available.</div>}{!currentLocation && !result?.markers.length && <div className="places-map-overlay" role="status">No map coordinates were returned. Place details remain available.</div>}{error && <div className="places-map-error" role="alert">{error}</div>}</div>
         <div className="places-results" aria-label="Choose a place">{result?.search.places.map((place, index) => {
           const opening = place.current_opening_hours || place.regular_opening_hours;
-          const thumbnail = selectedPhotos?.place_id === place.place_id ? selectedPhotos.photos[0] : null;
-          return <button className={`place-result ${selectedId === place.place_id ? "selected" : ""}`} aria-pressed={selectedId === place.place_id} type="button" key={place.place_id} ref={node => { if (node) cardRefs.current.set(place.place_id, node); else cardRefs.current.delete(place.place_id); }} onClick={() => selectPlace(place.place_id)}>
-            {/* Only authorized, on-demand photo responses have image URLs. */}
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            {thumbnail && <img src={thumbnail.photo_uri} alt="" referrerPolicy="no-referrer" />}
+          return <article className={`place-result-card ${selectedId === place.place_id ? "selected" : ""}`} key={`${place.place_id}:${place.photos[0]?.resource_name || "no-photo"}`}><PlaceCardPhoto place={place} onSelect={() => selectPlace(place.place_id)} /><button className={`place-result ${selectedId === place.place_id ? "selected" : ""}`} aria-pressed={selectedId === place.place_id} type="button" key={place.place_id} ref={node => { if (node) cardRefs.current.set(place.place_id, node); else cardRefs.current.delete(place.place_id); }} onClick={() => selectPlace(place.place_id)}>
             <strong>{index + 1}. {display(place)}</strong>
+            {place.formatted_address && <small>{place.formatted_address.text}</small>}
             {place.primary_type && <small className="place-type">{place.primary_type.replaceAll("_", " ")}</small>}
             {place.rating != null && <small>★ {place.rating}{place.user_rating_count != null ? ` (${place.user_rating_count})` : ""}</small>}
             {opening?.open_now != null && <small className={opening.open_now ? "place-open" : "place-closed"}>{opening.open_now ? "Open now" : "Closed now"}</small>}
             {formatDistance(currentLocation, place.location) && <small>{formatDistance(currentLocation, place.location)} straight-line</small>}
-          </button>;
+          </button></article>;
         })}</div>
       </div>
     </>}

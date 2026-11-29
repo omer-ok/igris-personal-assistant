@@ -221,13 +221,26 @@ class PlacesApiClient:
             params["maxHeightPx"] = max_height_px
         payload = await self._request_json("GET", f"/{resource_name}/media", params=params)
         uri = payload.get("photoUri")
-        if not isinstance(uri, str):
+        if not isinstance(uri, str) or (
+            self._api_key
+            and self._api_key.get_secret_value()
+            and self._api_key.get_secret_value() in uri
+        ):
             raise PlacesApiError("PLACES_MALFORMED_RESPONSE")
         try:
             # Validate as a safe transport URI without retaining raw response extras.
             return str(PlaceAttribution(photo_uri=uri).photo_uri)
         except ValidationError:
             raise PlacesApiError("PLACES_MALFORMED_RESPONSE") from None
+
+    async def get_photo_references(self, place_id: str) -> tuple[PlacePhotoReference, ...]:
+        """Refresh only photo metadata for an explicit later photo request."""
+        payload = await self._request_json(
+            "GET", f"/places/{place_id}", field_mask="id,photos,googleMapsUri"
+        )
+        if payload.get("id") != place_id:
+            raise PlacesApiError("PLACES_MALFORMED_RESPONSE")
+        return _photos(payload.get("photos"), payload.get("googleMapsUri"))
 
     def _search_response(
         self,
@@ -357,7 +370,7 @@ class PlacesApiClient:
                         return response.status_code, payload, dict(response.headers)
         except asyncio.CancelledError:
             raise
-        except TimeoutError:
+        except (TimeoutError, httpx.TimeoutException):
             raise PlacesApiError("PLACES_TIMEOUT", retryable=True) from None
         except httpx.HTTPError:
             raise PlacesApiError("PLACES_NETWORK_ERROR", retryable=True) from None
@@ -522,17 +535,21 @@ def _attributions(raw: object) -> tuple[PlaceAttribution, ...]:
 def _photos(raw: object, source_uri: str | None) -> tuple[PlacePhotoReference, ...]:
     if raw is None:
         return ()
-    if not isinstance(raw, list) or len(raw) > 10:
-        raise ValueError("invalid photos")
+    if not isinstance(raw, list):
+        return ()
     output: list[PlacePhotoReference] = []
-    for item in raw:
+    for item in raw[:10]:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str):
-            raise TypeError("invalid photo")
-        output.append(
-            PlacePhotoReference(
+            continue
+        try:
+            photo = PlacePhotoReference(
                 resource_name=item["name"],
                 author_attributions=_attributions(item.get("authorAttributions")),
-                source_uri=source_uri,
+                source_uri=item.get("googleMapsUri") or source_uri,
             )
-        )
+        except (ValueError, TypeError):
+            # Never display a photo with malformed attribution. Optional photo
+            # metadata must not discard valid search results or map coordinates.
+            continue
+        output.append(photo)
     return tuple(output)

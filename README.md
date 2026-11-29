@@ -226,9 +226,11 @@ the result. The Supervisor receives no raw client or Maps key.
 The dashboard renders a lazy-loaded map and synchronized markers and result
 cards from an accepted search. Selecting a place permits a subsequent chat
 request for its details or opening hours, using a short-lived server-issued
-selection capability and the authorized workflow. The component no longer
-automatically fetches details or photos through direct Places endpoints.
-Photo display through the workflow is not yet connected. Place text
+selection capability and the authorized workflow. Search cards automatically load
+one 480 px photo as they approach the viewport through the existing authenticated
+photo endpoint, with bounded concurrency and visible author/source attribution.
+Photo failure leaves the map and results usable. Explicit requests for more photos
+use the existing authorized tool with refreshed metadata. Place text
 is untrusted data; Igris does not follow instructions found in it.
 
 An explicit nearby request asks the browser for device location using its native
@@ -292,12 +294,14 @@ coordinates are trustworthy. Calendar and Documents grants remain memory-only.
 Gmail uses the approved Keychain store. Full browser and live-account acceptance remains
 outstanding.
 
-The Places service permits photo requests only with short-lived names returned by a current Places response; the
-service keeps an in-memory five-minute freshness guard, not a content cache.
-It stores no image bytes, image URLs, place result text, or permanent Maps
-data. Details, search results, and photos remain in the current process/UI
-session only. See [the Maps guide](docs/google-maps-places.md) for attribution,
-billing, and Google policy constraints.
+The photo display endpoint accepts only current observed photo names and returns
+`Cache-Control: no-store`. Its five-minute guard retains digests and attribution
+metadata, not reusable photo names or media URLs. Reusable search context excludes
+photo names; later explicit photo reads fetch fresh metadata. There is no application
+photo cache, Next image optimization, browser storage or durable photo storage.
+The map uses 24 custom SVG category pins and a distinct home pin for device search
+origin, with a generic fallback for unknown types. See [photos and markers](docs/places-photos-markers.md)
+for the asset catalog, field masks, cost bounds and verified acceptance.
 
 ## Gmail chat remediation
 

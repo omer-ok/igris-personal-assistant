@@ -1482,17 +1482,8 @@ class ChatExecutionService:
 
         selected_photo_request = None
         if followup == "photos" and selected_observation:
-            names = tuple(p.resource_name for p in selected_observation.photos[:3])
-            if not names:
-                return _failed_execution(
-                    task_id,
-                    conversation_id,
-                    "PLACE_PHOTOS_UNAVAILABLE",
-                    "Google returned no photo references for this place. Refresh its details and try again.",
-                )
-            selected_photo_request = PlacePhotosInput(
-                place_id=selected_observation.place_id, photo_resource_names=names
-            )
+            # Later explicit reads refresh photo metadata; names are not cached in context.
+            selected_photo_request = PlacePhotosInput(place_id=selected_observation.place_id)
 
         if route == "conversation":
             return ChatExecution(

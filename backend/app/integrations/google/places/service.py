@@ -2,17 +2,19 @@
 
 Unlike Gmail and Calendar, Places uses a restricted server API key rather than
 OAuth. The key and raw client remain private to this service.  The tiny
-in-memory photo registry is an authorization freshness guard, not a cache or
-database: it stores no images, URLs, place text, or durable application data.
+in-memory photo registry is an authorization freshness guard: it keeps digests
+and attribution metadata, never reusable photo names, media URLs or images.
 """
 
 import asyncio
+import hashlib
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from threading import Lock
 
 from app.integrations.google.places.client import PlacesApiClient, PlacesApiError
 from app.integrations.google.places.schemas import (
+    PlaceAttribution,
     PlaceDetailsInput,
     PlaceDetailsResponse,
     PlaceHoursInput,
@@ -45,7 +47,9 @@ class _PhotoReferenceRegistry:
     def __init__(self, *, clock: Clock, ttl: timedelta = timedelta(minutes=5)) -> None:
         self._clock = clock
         self._ttl = ttl
-        self._entries: dict[str, tuple[str, PlacePhotoReference, datetime]] = {}
+        self._entries: dict[
+            bytes, tuple[str, tuple[PlaceAttribution, ...], str | None, datetime]
+        ] = {}
         self._lock = Lock()
 
     def register(self, response: PlaceSearchResponse | PlaceDetailsResponse) -> None:
@@ -56,7 +60,16 @@ class _PhotoReferenceRegistry:
             self._remove_expired(now)
             for place in places:
                 for photo in place.photos:
-                    self._entries[photo.resource_name] = (place.place_id, photo, expires)
+                    # Keep a one-way authorization digest, never a reusable photo name/URI.
+                    digest = hashlib.sha256(photo.resource_name.encode()).digest()
+                    self._entries[digest] = (
+                        place.place_id,
+                        photo.author_attributions,
+                        photo.source_uri,
+                        expires,
+                    )
+            while len(self._entries) > 4096:
+                del self._entries[next(iter(self._entries))]
 
     def resolve(self, *, place_id: str, names: tuple[str, ...]) -> tuple[PlacePhotoReference, ...]:
         now = self._now()
@@ -64,10 +77,14 @@ class _PhotoReferenceRegistry:
             self._remove_expired(now)
             references: list[PlacePhotoReference] = []
             for name in names:
-                entry = self._entries.get(name)
+                entry = self._entries.get(hashlib.sha256(name.encode()).digest())
                 if entry is None or entry[0] != place_id:
                     raise PlacesServiceError("PLACES_PHOTO_REFERENCE_EXPIRED")
-                references.append(entry[1])
+                references.append(
+                    PlacePhotoReference(
+                        resource_name=name, author_attributions=entry[1], source_uri=entry[2]
+                    )
+                )
             return tuple(references)
 
     def _now(self) -> datetime:
@@ -77,7 +94,7 @@ class _PhotoReferenceRegistry:
         return current.astimezone(UTC)
 
     def _remove_expired(self, now: datetime) -> None:
-        for name, (_, _, expires) in tuple(self._entries.items()):
+        for name, (_, _, _, expires) in tuple(self._entries.items()):
             if expires <= now:
                 del self._entries[name]
 
@@ -128,10 +145,12 @@ class PlacesService:
             raise PlacesServiceError(exc.code, provider_status=exc.provider_status) from None
 
     async def get_place_photos(self, request: PlacePhotosInput) -> PlacePhotosResponse:
-        references = self._photos.resolve(
-            place_id=request.place_id, names=request.photo_resource_names
-        )
         try:
+            references = (
+                self._photos.resolve(place_id=request.place_id, names=request.photo_resource_names)
+                if request.photo_resource_names
+                else (await self._client.get_photo_references(request.place_id))[:3]
+            )
             photo_uris = await asyncio.gather(
                 *(
                     self._client.get_photo_uri(

@@ -1,5 +1,5 @@
 type MapInstance = { fitBounds(bounds: unknown): void; setCenter(center: { lat: number; lng: number }): void; setZoom(zoom: number): void };
-type AdvancedMarker = { map: MapInstance | null; zIndex?: number; append(child: PinElement): void; addEventListener(name: "gmp-click", listener: () => void): void; removeEventListener(name: "gmp-click", listener: () => void): void };
+type AdvancedMarker = { map: MapInstance | null; zIndex?: number; append(child: PinElement | HTMLElement): void; addEventListener(name: "gmp-click", listener: () => void): void; removeEventListener(name: "gmp-click", listener: () => void): void };
 type PinElement = { background: string; borderColor: string; glyphColor: string; glyphText?: string; scale: number };
 type MapsApi = { maps: { Map: new (element: HTMLElement, options: Record<string, unknown>) => MapInstance; LatLngBounds: new () => { extend(value: { lat: number; lng: number }): void }; importLibrary(name: "maps" | "marker" | "core"): Promise<Record<string, unknown>> } };
 
@@ -45,9 +45,17 @@ export async function loadGoogleMaps(apiKey: string): Promise<MapsApi> {
   return loader;
 }
 
+type MarkerEntry = { marker: AdvancedMarker; pin?: PinElement; visual?: HTMLElement; anchor?: boolean };
+
 /** Reflect the same selected place in the imperative Maps marker layer. */
-export function setMarkerSelection(markers: Map<string, { marker: AdvancedMarker; pin: PinElement; anchor?: boolean }>, selectedId: string | null): void {
+export function setMarkerSelection(markers: Map<string, MarkerEntry>, selectedId: string | null): void {
   for (const [id, entry] of markers) {
+    if (entry.visual) {
+      entry.visual.classList.toggle("is-selected", id === selectedId);
+      entry.marker.zIndex = entry.anchor ? 2 : id === selectedId ? 1 : 0;
+      continue;
+    }
+    if (!entry.pin) continue;
     if (entry.anchor) {
       entry.pin.background = "#f4b66a";
       entry.pin.borderColor = "#8b5a22";
@@ -64,4 +72,4 @@ export function setMarkerSelection(markers: Map<string, { marker: AdvancedMarker
   }
 }
 
-export type { AdvancedMarker, MapInstance, MapsApi, PinElement };
+export type { AdvancedMarker, MapInstance, MapsApi, PinElement, MarkerEntry };

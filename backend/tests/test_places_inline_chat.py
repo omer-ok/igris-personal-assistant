@@ -211,7 +211,8 @@ async def test_structured_followups_and_authorized_photos(monkeypatch):
             objective=hours, **{**args, "selected_place_id": "unobserved"}
         )
         assert denied.status == TaskStatus.FAILED and denied.error.code == "PLACE_SELECTION_INVALID"
-        assert len(observed) == 3
+        # Explicit photos refresh metadata rather than reuse a stored photo name.
+        assert len(observed) == 4
 
 
 async def test_explicit_location_overrides_saved_scope(monkeypatch):

@@ -21,6 +21,17 @@
 
 ## Current architecture override — Phase 1.12 remediation
 
+Places photos and marker update (30 November 2026): Search cards automatically
+request one current photo lazily through the existing authenticated photo endpoint.
+Keep three UI requests and the existing two provider requests as concurrency bounds.
+Do not retain photo names in reusable server context or cache media URIs; the photo
+freshness guard stores authorization digests and attribution metadata only. Explicit
+later photo tool calls refresh metadata by the authorized selected place ID.
+Display author attribution and the individual photo's Google Maps source link.
+Use the 24 local SVG assets in `frontend/public/markers/`, resolved primarily from
+provider types; preserve generic fallback, Advanced Marker selection and location
+consent. See `docs/places-photos-markers.md` for implementation and acceptance.
+
 Places chat update (29 November 2026): Places results, maps, alternatives and
 selected-place actions now render inside each chat response. The separate Places
 navigation and search form are removed. Reuse the existing Maps loader, Map ID,

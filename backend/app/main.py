@@ -769,7 +769,14 @@ def create_app(
         response_model=PlacePhotosResponse,
         dependencies=[Depends(require_local_token)],
     )
-    async def place_photos(request: Request, input_value: PlacePhotosInput) -> PlacePhotosResponse:
+    async def place_photos(
+        request: Request, input_value: PlacePhotosInput, response: Response
+    ) -> PlacePhotosResponse:
+        response.headers["Cache-Control"] = "no-store"
+        # This lazy display endpoint accepts only names from the current search.
+        # Metadata refresh by place ID is reserved for the authorized agent tool.
+        if not input_value.photo_resource_names:
+            raise HTTPException(status_code=400, detail="Current photo references are required")
         return await run_places_operation(
             "photos", lambda: configured_places_service(request).get_place_photos(input_value)
         )
